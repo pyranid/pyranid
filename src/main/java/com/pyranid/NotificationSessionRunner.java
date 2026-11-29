@@ -95,7 +95,7 @@ final class NotificationSessionRunner {
 		Boolean initialAutoCommit = null;
 		NotificationSetupPhase setupPhase = NotificationSetupPhase.CAPABILITY;
 		UnsupportedOperationException frameworkUnsupportedFailure = null;
-		AtomicReference<SQLException> registrationStatementFailure = new AtomicReference<>();
+		AtomicReference<SQLException> setupStatementFailure = new AtomicReference<>();
 		boolean initialSanitationComplete = false;
 
 		try {
@@ -130,7 +130,7 @@ final class NotificationSessionRunner {
 			}
 
 			setupPhase = NotificationSetupPhase.SANITIZE_UNLISTEN;
-			transport.unlistenAll();
+			transport.unlistenAll(setupStatementFailure::set);
 
 			setupPhase = NotificationSetupPhase.SANITIZE_DRAIN;
 			requireNonNull(transport.drain(), "Notification transport returned a null batch");
@@ -140,7 +140,7 @@ final class NotificationSessionRunner {
 
 			initialSanitationComplete = true;
 			setupPhase = NotificationSetupPhase.REGISTER;
-			transport.listen(channels, registrationStatementFailure::set);
+			transport.listen(channels, setupStatementFailure::set);
 
 			if (transport.isConnectionUncertain())
 				throw new SQLException("Notification transport became uncertain during registration");
@@ -150,7 +150,7 @@ final class NotificationSessionRunner {
 		} catch (Throwable setupCause) {
 			boolean connectionFailure = isNotificationConnectionFailure(connection, setupCause);
 			Throwable setupFailure = normalizeNotificationSetupFailure(
-					setupCause, frameworkUnsupportedFailure, registrationStatementFailure.get(),
+					setupCause, frameworkUnsupportedFailure, setupStatementFailure.get(),
 					setupPhase, connectionFailure, databaseType);
 
 			if (notificationSessionId != null) {
@@ -275,7 +275,7 @@ final class NotificationSessionRunner {
 	@NonNull
 	private static Throwable normalizeNotificationSetupFailure(@NonNull Throwable setupCause,
 																					 @Nullable UnsupportedOperationException frameworkUnsupportedFailure,
-																					 @Nullable SQLException registrationStatementFailure,
+																					 @Nullable SQLException setupStatementFailure,
 																					 @NonNull NotificationSetupPhase setupPhase,
 																											 boolean connectionFailure,
 																											 @NonNull DatabaseType databaseType) {
@@ -300,10 +300,10 @@ final class NotificationSessionRunner {
 					"Notification listening is not supported by the current database driver connection", setupCause);
 		}
 
-		// Pyranid generates the registration SQL itself and validates every channel first. Classify only the
+		// Pyranid generates UNLISTEN and LISTEN itself and validates every channel first. Classify only the
 		// exact SQLException raised by Statement.execute(); statement creation and close failures remain JDBC errors.
-		if (setupPhase == NotificationSetupPhase.REGISTER
-				&& setupCause == registrationStatementFailure
+		if ((setupPhase == NotificationSetupPhase.SANITIZE_UNLISTEN || setupPhase == NotificationSetupPhase.REGISTER)
+				&& setupCause == setupStatementFailure
 				&& !isNotificationStatementConnectionFailure(setupCause)
 				&& isNotificationStatementUnsupported(setupCause)) {
 			return new UnsupportedOperationException(

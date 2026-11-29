@@ -227,8 +227,10 @@ public final class StatementLog<T> {
 
 	/**
 	 * Elapsed time from executor entry, before connection/lock acquisition, through resource cleanup.
-	 * Includes consumer time while a stream remains open, and ends at stream exhaustion or explicit early closure.
-	 * Later application callback work, SQL compilation, and terminal statement metrics/logger callbacks are excluded.
+	 * Includes stream consumer time while the statement holds resources. If a standalone PostgreSQL stream
+	 * starts a private transaction, elapsed time includes callback work after cursor exhaustion or early close
+	 * and ends after transaction completion and connection release. SQL compilation and terminal statement
+	 * metrics and logging are excluded.
 	 * This is measured independently of the active phase sum returned by {@link #getTotalDuration()}.
 	 *
 	 * @return elapsed duration, absent for manually constructed logs unless explicitly supplied

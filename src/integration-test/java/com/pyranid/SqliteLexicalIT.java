@@ -10,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -25,4 +26,19 @@ class SqliteLexicalIT {
 					+ "/* outer /* inner */ WHERE [value:ignored]=:value").bind("value", 42).fetchObject(Integer.class).orElseThrow());
 		}
 	}
+	@Test
+	void nativeMarkersCannotSilentlyShiftAnUpdateBinding() {
+		DataSource source = new AbstractPortableJdbcIntegrationTests.DriverManagerDataSource(
+				"jdbc:sqlite:" + directory.resolve("markers.db"), null, null);
+		Database database = Database.with(source, DatabaseType.SQLITE).build();
+		database.query("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)").execute();
+		database.query("INSERT INTO items VALUES (1, 'original')").execute();
+		for (String marker : List.of("@legacy", "$legacy", ":1", "#legacy", "$tag$$tag$")) {
+			assertThrows(IllegalArgumentException.class, () -> database.query("UPDATE items SET value=" + marker + " WHERE id=:id")
+					.bind("id", 1).execute());
+			assertEquals("original", database.query("SELECT value FROM items WHERE id=1").fetchObject(String.class).orElseThrow());
+		}
+		assertEquals(17, database.query("SELECT 🚀$key FROM (SELECT :value AS 🚀$key)").bind("value", 17).fetchObject(Integer.class).orElseThrow());
+	}
+
 }

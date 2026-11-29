@@ -795,9 +795,9 @@ public class DatabaseTests {
 		String sql = "SELECT [:first, :second] AS values WHERE :enabled";
 
 		Assertions.assertEquals(List.of("first", "second", "enabled"),
-				parseNamedParameters(sql, SqlCompiler.SqlLexicalMode.DUCK_DB));
+				parseNamedParameters(sql, DatabaseType.DUCK_DB));
 		Assertions.assertEquals(List.of("enabled"),
-				parseNamedParameters(sql, SqlCompiler.SqlLexicalMode.STANDARD));
+				parseNamedParameters(sql, DatabaseType.POSTGRESQL));
 	}
 
 	@Test
@@ -811,14 +811,14 @@ public class DatabaseTests {
 	public void testMySqlNamedParameterParsingSkipsHashCommentsAndBackslashEscapedStrings() {
 		String sql = "SELECT 'it\\'s :ignored' # :also_ignored\nFROM t WHERE id = :id";
 
-		Assertions.assertEquals(List.of("id"), parseNamedParameters(sql, SqlCompiler.SqlLexicalMode.MYSQL));
+		Assertions.assertEquals(List.of("id"), parseNamedParameters(sql, DatabaseType.MYSQL));
 	}
 
 	@Test
 	public void testStandardNamedParameterParsingPreservesPostgresHashOperators() {
 		String sql = "SELECT payload #> :path FROM t WHERE id = :id";
 
-		Assertions.assertEquals(List.of("path", "id"), parseNamedParameters(sql, SqlCompiler.SqlLexicalMode.STANDARD));
+		Assertions.assertEquals(List.of("path", "id"), parseNamedParameters(sql, DatabaseType.POSTGRESQL));
 	}
 
 	@Test
@@ -855,11 +855,11 @@ public class DatabaseTests {
 						.bind("ignored", 1)
 						.bind("id", 7)
 						.execute());
-		Assertions.assertTrue(exception.getMessage().contains("not valid for the configured database SQL syntax"));
+		Assertions.assertTrue(exception.getMessage().contains("Unknown named parameter"));
 	}
 
 	@Test
-	public void testParsedSqlCacheStoresLexicalVariantsAsOneEntry() throws Exception {
+	public void testParsedSqlCacheStoresOneEntryPerStatement() throws Exception {
 		Database db = Database.with(createInMemoryDataSource("parsed_sql_variant_cache"), DatabaseType.GENERIC)
 				.parsedSqlCacheCapacity(8)
 				.build();
@@ -986,9 +986,9 @@ public class DatabaseTests {
 				WHERE id = :id
 				""";
 
-		List<String> parameterNames = parseNamedParameters(sql);
-
-		Assertions.assertEquals(List.of("param_inside", "id"), parameterNames);
+		IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+				() -> parseNamedParameters(sql));
+		Assertions.assertTrue(failure.getMessage().contains("Native parameter"));
 	}
 
 	@Test
@@ -2744,16 +2744,6 @@ public class DatabaseTests {
 
 		Assertions.assertTrue(resultSetMapper.getRowPlanningCacheForResultClass(EmployeeClass.class) instanceof ConcurrentLruMap,
 				"Row-plan cache should use LRU by default");
-	}
-
-	@Test
-	@SuppressWarnings("removal")
-	public void testPreferredColumnMapperCacheCapacityIsRetainedAsValidatedNoOp() {
-		Assertions.assertNotNull(ResultSetMapper.withPlanCachingEnabled(true)
-				.preferredColumnMapperCacheCapacity(2)
-				.build());
-		Assertions.assertThrows(IllegalArgumentException.class, () -> ResultSetMapper.withPlanCachingEnabled(true)
-				.preferredColumnMapperCacheCapacity(-1));
 	}
 
 	@Test
@@ -5762,25 +5752,12 @@ public class DatabaseTests {
 						.fetchObject(Locale.class));
 	}
 
-	@SuppressWarnings("unchecked")
-	private static List<String> parseNamedParameters(@NonNull String sql) {
-		return parseNamedParameters(sql, SqlCompiler.SqlLexicalMode.STANDARD);
+	private static List<String> parseNamedParameters(String sql) {
+		return parseNamedParameters(sql, DatabaseType.POSTGRESQL);
 	}
 
-	@SuppressWarnings("unchecked")
-	private static List<String> parseNamedParameters(@NonNull String sql,
-																							 SqlCompiler.SqlLexicalMode lexicalMode) {
-		requireNonNull(sql);
-		requireNonNull(lexicalMode);
-
-		try {
-			SqlCompiler.ParsedSql parsedSql = SqlCompiler.parseNamedParameterSql(sql, lexicalMode);
-			Field parameterNamesField = parsedSql.getClass().getDeclaredField("parameterNames");
-			parameterNamesField.setAccessible(true);
-			return (List<String>) parameterNamesField.get(parsedSql);
-		} catch (Exception e) {
-			throw new RuntimeException("Unable to parse named parameters for test", e);
-		}
+	private static List<String> parseNamedParameters(String sql, DatabaseType databaseType) {
+		return SqlCompiler.parseNamedParameterSql(sql, databaseType).parameterNames;
 	}
 
 	private static void assertUnterminatedSql(@NonNull String sql,
@@ -5789,7 +5766,7 @@ public class DatabaseTests {
 		requireNonNull(expectedConstruct);
 
 		IllegalArgumentException exception = Assertions.assertThrows(IllegalArgumentException.class,
-				() -> SqlCompiler.parseNamedParameterSql(sql));
+				() -> SqlCompiler.parseNamedParameterSql(sql, DatabaseType.POSTGRESQL));
 
 		Assertions.assertTrue(exception.getMessage().contains("Unterminated " + expectedConstruct),
 				format("Expected unterminated construct '%s' in message: %s", expectedConstruct, exception.getMessage()));

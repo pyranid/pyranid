@@ -59,6 +59,15 @@ class PostgreSqlLexicalIT {
 		}
 	}
 
+	@Test
+	void mixedNumberedParametersFailAndDollarQuotedBodiesStayOpaque() {
+		Database database = Database.with(source(), DatabaseType.POSTGRESQL).build();
+		assertThrows(IllegalArgumentException.class,
+				() -> database.query("SELECT $1::integer + :value::integer").bind("value", 6).fetchObject(Integer.class));
+		assertEquals("$1 :ignored", database.query("SELECT $body$$1 :ignored$body$ WHERE :value::integer=6")
+				.bind("value", 6).fetchObject(String.class).orElseThrow());
+	}
+
 	private static DataSource source() {
 		PGSimpleDataSource source = new PGSimpleDataSource();
 		source.setUrl(POSTGRES.getJdbcUrl()); source.setUser(POSTGRES.getUsername()); source.setPassword(POSTGRES.getPassword());

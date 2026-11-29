@@ -47,6 +47,11 @@ import static java.util.Objects.requireNonNull;
  * Represents a database transaction.
  * <p>
  * Note that commit and rollback operations are controlled internally by {@link Database}.
+ * <p>
+ * SQLite transactions using the Xerial driver observe implicit full rollbacks. Further Pyranid JDBC operations
+ * and commit are refused after such a rollback. If a wrapper hides the driver's rollback listener, an observed
+ * JDBC failure likewise blocks further work until a successful rollback to an existing savepoint or the end of
+ * the transaction. JDBC callbacks must stop using their borrowed handles when the underlying transaction ends.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 1.0.0
@@ -99,6 +104,10 @@ public final class Transaction {
 	// Guarded by connectionLock. These describe the existing physical connection, never ambient work.
 	@Nullable
 	private Throwable firstSuspectFailure;
+	@Nullable
+	private SqliteRollbackMonitor sqliteRollbackMonitor;
+	@Nullable
+	private volatile Throwable unverifiedSqliteJdbcFailure;
 	@Nullable
 	private Throwable metadataProtectionFailure;
 	private boolean completionValidationRequired;
@@ -212,7 +221,7 @@ public final class Transaction {
 			lockConnectionInterruptibly("roll back to a savepoint");
 			connectionLockAcquired = true;
 			assertNotCompleted("roll back to a savepoint");
-			Connection connection = getConnection();
+			Connection connection = getConnection(true);
 			acquired = true;
 			connection.rollback(savepoint);
 			clearSuspectFailure();
@@ -505,6 +514,7 @@ public final class Transaction {
 			// outcome uncertain because none has issued the physical commit yet.
 			assertSavepointScopeAccess();
 			throwMetadataProtectionFailureIfPresent();
+			checkSqliteTransaction(false);
 			TransactionCompletionValidation.validate(requireNonNull(this.connection), this.databaseType,
 					this.firstSuspectFailure, this.completionValidationRequired);
 
@@ -553,9 +563,16 @@ public final class Transaction {
 	void recordSuspectFailure(@NonNull Throwable failure) {
 		requireNonNull(failure);
 		assertConnectionLockHeld();
-		if (this.connection != null && this.physicalTransactionBeginState == PhysicalTransactionBeginState.READY
-				&& this.completionPhase != CompletionPhase.COMPLETED && this.firstSuspectFailure == null)
-			this.firstSuspectFailure = failure;
+		if (this.connection == null || this.physicalTransactionBeginState != PhysicalTransactionBeginState.READY
+				|| this.completionPhase == CompletionPhase.COMPLETED) return;
+		if (this.firstSuspectFailure == null) this.firstSuspectFailure = failure;
+		if (this.databaseType == DatabaseType.SQLITE) recordUnverifiedSqliteFailure(failure);
+	}
+
+	void recordUnverifiedSqliteFailure(Throwable failure) {
+		if (this.sqliteRollbackMonitor == null && this.unverifiedSqliteJdbcFailure == null
+				&& ThrowableGraph.inspect(failure, t -> t instanceof SQLException ? 1 : 0, 1) != 0)
+			this.unverifiedSqliteJdbcFailure = failure;
 	}
 
 	void requireCompletionValidation() {
@@ -577,6 +594,7 @@ public final class Transaction {
 	private void clearSuspectFailure() {
 		assertConnectionLockHeld();
 		this.firstSuspectFailure = null;
+		this.unverifiedSqliteJdbcFailure = null;
 	}
 
 	private void assertConnectionLockHeld() {
@@ -634,14 +652,20 @@ public final class Transaction {
 	 */
 	@NonNull
 	Connection getConnection() {
+		return getConnection(false);
+	}
+
+	private Connection getConnection(boolean recoveringToSavepoint) {
 		lockConnectionInterruptibly("get the transaction connection");
 
 		try {
 			assertNotCompleted("get the transaction connection");
 			assertSavepointScopeAccess();
 
-			if (this.physicalTransactionBeginState == PhysicalTransactionBeginState.READY)
+			if (this.physicalTransactionBeginState == PhysicalTransactionBeginState.READY) {
+				checkSqliteTransaction(recoveringToSavepoint);
 				return requireNonNull(this.connection);
+			}
 
 			throwPhysicalTransactionBeginFailureIfPresent();
 
@@ -669,6 +693,25 @@ public final class Transaction {
 		}
 	}
 
+	void checkSqliteTransaction() {
+		checkSqliteTransaction(false);
+	}
+
+	private void checkSqliteTransaction(boolean recoveringToSavepoint) {
+		if (this.sqliteRollbackMonitor != null && this.sqliteRollbackMonitor.rolledBack())
+			throw databaseException("SQLite rolled back the transaction before completion", this.firstSuspectFailure);
+		if (!recoveringToSavepoint && this.unverifiedSqliteJdbcFailure != null)
+			throw databaseException("Cannot verify SQLite transaction continuity after a JDBC failure", this.unverifiedSqliteJdbcFailure);
+	}
+
+	void detachSqliteRollbackMonitor() throws SQLException {
+		if (this.sqliteRollbackMonitor != null) {
+			SqliteRollbackMonitor monitor = this.sqliteRollbackMonitor;
+			this.sqliteRollbackMonitor = null;
+			monitor.detach();
+		}
+	}
+
 	@NonNull
 	private Connection beginPhysicalTransaction() {
 		long startTime = nanoTime();
@@ -683,6 +726,15 @@ public final class Transaction {
 			} catch (SQLException e) {
 				DatabaseException wrapped = databaseException("Unable to acquire database connection", e);
 				throw wrapped;
+			}
+
+			if (this.databaseType == DatabaseType.SQLITE) {
+				try {
+					this.sqliteRollbackMonitor = SqliteRollbackMonitor.prepare(this.connection);
+					if (this.sqliteRollbackMonitor != null) this.sqliteRollbackMonitor.install();
+				} catch (SQLException failure) {
+					throw databaseException("Unable to observe SQLite transaction rollbacks", failure);
+				}
 			}
 
 			this.connectionAcquiredAtNanos = nanoTime();
@@ -956,6 +1008,7 @@ public final class Transaction {
 			try {
 				this.completionPhase = CompletionPhase.COMPLETED;
 				this.firstSuspectFailure = null;
+				this.unverifiedSqliteJdbcFailure = null;
 				this.metadataProtectionFailure = null;
 				this.completionValidationRequired = false;
 			} finally {
@@ -1101,7 +1154,7 @@ public final class Transaction {
 		try {
 			lockConnectionInterruptibly("roll back to a savepoint");
 			rollbackConnectionLockAcquired = true;
-			Connection connection = getConnection();
+			Connection connection = getConnection(true);
 			rollbackConnectionAcquired = true;
 			connection.rollback(savepoint);
 			clearSuspectFailure();

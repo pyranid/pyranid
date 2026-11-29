@@ -37,7 +37,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
@@ -68,18 +67,6 @@ class GenericDialect implements DatabaseDialect {
 	@Override
 	public DatabaseNotificationSupport notificationSupport() {
 		return UnsupportedDatabaseNotificationSupport.INSTANCE;
-	}
-
-	@NonNull
-	@Override
-	public List<String> sqlFragmentsForOperators(@NonNull Boolean hasQuestionMarkOperators,
-																							 @NonNull List<String> sqlFragments,
-																							 @NonNull List<@NonNull List<@NonNull Integer>> questionMarkOperatorFragmentIndexes) {
-		requireNonNull(hasQuestionMarkOperators);
-		requireNonNull(sqlFragments);
-		requireNonNull(questionMarkOperatorFragmentIndexes);
-
-		return sqlFragments;
 	}
 
 	@NonNull

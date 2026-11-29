@@ -20,16 +20,27 @@ API compatibility is machine-checked on every build by the
 [japicmp](https://siom79.github.io/japicmp/) Maven plugin (see `pom.xml`), configured to fail the build on
 binary- or source-incompatible changes and to validate the version number against the nature of the change
 (`breakBuildBasedOnSemanticVersioning`). The comparison baseline is pinned via the `japicmp.baseline.version`
-property. The current baseline is the released **4.8.0** artifact. The old exclusions for APIs removed
-in 4.8.0 have been removed. The checked report excludes only
-`ParameterRedactor#redactParameter(StatementContext, Integer, Object)` for the approved 4.9.0 return-type
-change; every other public member is gated. The separate unfiltered API report still exposes this break.
-Remove that exact-method exception when the baseline advances beyond 4.8.0.
+property. The 4.10.0 release compares all public API against the released **4.9.0** artifact.
+The full report includes every change. The build check excludes only the two removals listed below.
+
+### Intentional removals in 4.10.0
+
+4.10.0 removes two members deprecated since 4.5.0: `ResultSetMapper.DEFAULT_PREFERRED_COLUMN_MAPPER_CACHE_CAPACITY`
+and `ResultSetMapper.Builder.preferredColumnMapperCacheCapacity(Integer)`. Both belonged to the discontinued
+preferred custom-column-mapper cache. Delete the builder call and its configuration value. Recompile callers
+that invoked the setter to avoid a `NoSuchMethodError`. Java ordinarily inlined the constant's value (`256`)
+into compiled callers. Remove source and reflective references to that field as well.
+
+### Primitive values in public APIs
+
+Pyranid uses boxed types for scalar values in application-facing APIs so their nullness can be expressed
+with JSpecify. Overrides of Java's `equals(Object)` and `hashCode()` retain the required primitive return
+types. Array-based APIs such as `Parameters.inList(int[])` and `Parameters.vectorOfDoubles(double[])`
+accept reference containers with primitive elements.
 
 ### Intentional breaks in 4.7.0
 
-4.7.0 changes two public members from primitives to their boxed wrapper types so the whole public API
-expresses nullness uniformly with JSpecify annotations, which cannot be applied to primitives:
+4.7.0 changed two public members from primitives to their boxed wrapper types:
 
 * `ParameterRedactor#redactParameter(...)` - the `parameterIndex` parameter changed from `int` to
   `@NonNull Integer`, matching every sibling SPI (`PreparedStatementBinder#bindParameter(...)`,
@@ -37,8 +48,8 @@ expresses nullness uniformly with JSpecify annotations, which cannot be applied 
 * `ResultSetMapper#DEFAULT_PLAN_CACHE_CAPACITY` - changed from `int` to `Integer`. Beyond consistency,
   this removes a compile-time-constant hazard: a `static final int` is inlined into callers, so retuning
   the default would silently not reach an application until it was recompiled.
-  `ResultSetMapper#DEFAULT_PREFERRED_COLUMN_MAPPER_CACHE_CAPACITY` deliberately stays `int`: it is already
-  deprecated for removal in 5.0.0 and has no effect, so neither argument for boxing applies to it.
+  The deprecated `ResultSetMapper#DEFAULT_PREFERRED_COLUMN_MAPPER_CACHE_CAPACITY` stayed an `int` through
+  4.9.x. 4.10.0 removes it.
 
 These are binary-incompatible, so code compiled against 4.6.x must be recompiled. Ordinary method calls
 continue to compile via autoboxing, and inferred lambda parameters need no source change. Named or anonymous

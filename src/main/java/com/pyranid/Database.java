@@ -123,7 +123,7 @@ public final class Database {
 		int parsedSqlCacheCapacity = builder.parsedSqlCacheCapacity == null
 				? DEFAULT_PARSED_SQL_CACHE_CAPACITY
 				: builder.parsedSqlCacheCapacity;
-		this.sqlCompiler = new SqlCompiler(parsedSqlCacheCapacity);
+		this.sqlCompiler = new SqlCompiler(this.databaseType, parsedSqlCacheCapacity);
 		this.defaultIdGenerator = new AtomicLong();
 		this.statementExecutor = new StatementExecutor(this, this.instanceProvider, this.resultSetMapper, preparedStatementBinder,
 				statementLogger, this.metricsCollectorDispatcher, new StatementConnections(this.dataSource,
@@ -535,7 +535,7 @@ public final class Database {
 	 * @param retryPolicy           retry policy to apply
 	 * @param transactionalOperation the operation to perform transactionally
 	 * @param <T>                    the type to be returned
-	 * @return retry result containing the successful transaction value and any failures retried before success
+	 * @return retry result containing the final completion, callback value and any previously retried failures
 	 * @since 4.4.0
 	 */
 	@NonNull
@@ -590,7 +590,7 @@ public final class Database {
 	 * @param transactionOptions     options to apply to each transaction attempt
 	 * @param transactionalOperation the operation to perform transactionally
 	 * @param <T>                    the type to be returned
-	 * @return retry result containing the successful transaction value and any failures retried before success
+	 * @return retry result containing the final completion, callback value and any previously retried failures
 	 * @since 4.4.0
 	 */
 	@NonNull
@@ -604,7 +604,8 @@ public final class Database {
 		if (currentTransaction().isPresent())
 			throw new IllegalStateException("transactionWithRetry must not be called within an existing transaction");
 
-		return RetryExecutor.DEFAULT.execute(retryPolicy, () -> transaction(transactionOptions, transactionalOperation));
+		var attempts = RetryExecutor.DEFAULT.execute(retryPolicy, () -> this.transactions.runAttempt(transactionOptions, transactionalOperation));
+		return new TransactionRetryResult<>(attempts.value().attemptedValue(), attempts.value().completion(), attempts.priorFailures());
 	}
 
 	static void closeConnection(@NonNull Connection connection, @NonNull DatabaseDialect databaseDialect) {
@@ -921,7 +922,7 @@ public final class Database {
 	 * Creates a fluent builder for executing SQL.
 	 * <p>
 	 * Named parameters use the {@code :paramName} syntax and are bound via {@link Query#bind(String, Object)}.
-	 * Positional parameters via {@code ?} are not supported.
+	 * The configured dialect determines which names can be bound. See {@link Query} for native parameter rules.
 	 * Pyranid ignores parameter-looking text inside SQL string literals, quoted identifiers, comments, PostgreSQL
 	 * dollar-quoted strings, and SQL Server-style bracket-quoted identifiers. PostgreSQL JSONB/hstore {@code ?},
 	 * {@code ?|}, and {@code ?&} operators are supported; when running against {@link DatabaseType#POSTGRESQL}, Pyranid
@@ -1176,7 +1177,8 @@ public final class Database {
 		requireNonNull(rawConnectionOperation);
 
 		return performRawConnectionOperation(connection -> {
-			PyranidRawConnection rawConnection = new PyranidRawConnection(connection);
+			Transaction sqliteTransaction = currentTransaction().filter(owner -> owner.getDatabaseType() == DatabaseType.SQLITE).orElse(null);
+			PyranidRawConnection rawConnection = new PyranidRawConnection(connection, sqliteTransaction);
 
 			try {
 				Optional<T> result = rawConnectionOperation.perform(rawConnection);

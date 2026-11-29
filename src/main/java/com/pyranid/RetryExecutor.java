@@ -21,7 +21,6 @@ import org.jspecify.annotations.NonNull;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -40,7 +39,9 @@ final class RetryExecutor {
 		this.sleeper = requireNonNull(sleeper);
 	}
 
-	<T> TransactionRetryResult<T> execute(RetryPolicy retryPolicy, Supplier<Optional<T>> operation) {
+	record Attempts<T>(T value, List<DatabaseException> priorFailures) {}
+
+	<T> Attempts<T> execute(RetryPolicy retryPolicy, Supplier<T> operation) {
 		requireNonNull(retryPolicy);
 		requireNonNull(operation);
 		Duration budget = retryPolicy.getMaxElapsedTime().orElse(null);
@@ -58,7 +59,7 @@ final class RetryExecutor {
 
 			TransactionRetrySafety attemptSafety = new TransactionRetrySafety();
 			try (var ignored = attemptSafety.activate()) {
-				return TransactionRetryResult.of(operation.get(), priorFailures);
+				return new Attempts<>(operation.get(), priorFailures);
 			} catch (DatabaseException failure) {
 				// Outcome fences precede any user policy invocation. An enclosing rollback must not erase evidence
 				// that an independent inner transaction committed or has an unknown outcome.

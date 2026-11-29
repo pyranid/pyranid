@@ -2,6 +2,31 @@
 
 All notable changes to Pyranid will be documented in this file.
 
+<a id="release-4-10-0"></a>
+
+## 4.10.0
+
+### Removed
+
+- Removed `ResultSetMapper.DEFAULT_PREFERRED_COLUMN_MAPPER_CACHE_CAPACITY` and `ResultSetMapper.Builder.preferredColumnMapperCacheCapacity(Integer)`. Both were deprecated in 4.5.0 after preferred-mapper caching was discontinued. Delete calls to the setter and references to the constant, then recompile. [Compatibility details](COMPATIBILITY.md#intentional-removals-in-4100)
+
+### Added
+
+- `TransactionRetryResult.getCompletion()` returns the final attempt’s completion, including a normally returning rollback-only attempt.
+- `Query.executeBatchIncrementally(Iterable, Consumer)` streams input in bounded chunks and reports JDBC update counts per chunk. Its default chunk size is 500.
+- `RowMapper<T>` projections work with single-row, list, stream and DML-returning terminals. `Row.as(Class)` delegates to the effective result-set mapper.
+- `Parameters.sqlArrayOf(typeName, elementClass, list)` preserves the Java array type even for an empty list. `SqlArrayParameter.getElementList()` provides safe list access across factories.
+
+### Fixed
+
+- Standalone PostgreSQL cursor transactions wait for the stream callback and close handlers to succeed before committing, including when the callback consumes the entire result.
+- SQLite managed transactions stop accepting new work after a driver-observed implicit rollback. Wrappers that hide the native driver use conservative handling after a JDBC failure.
+- Named parameter compilation uses the configured dialect. Conflicting native markers fail before JDBC can shift bindings. MySQL and MariaDB distinguish arithmetic with two adjacent minus signs from a line comment.
+- Strict temporal text conversion rejects invalid dates and times consistently in scalar and row mappings. Exact conversions from floating-point to integer targets preserve large representable integers.
+- Public type-use annotations distinguish nullable projected rows and SQL-array elements from non-null JDBC update counts. `Row` declares its thread confinement.
+- Notification listener setup recognizes server feature errors from the initial generated `UNLISTEN *` as well as from `LISTEN`.
+- The payroll and receipt examples check affected rows and schedule side effects using transaction completion or a transactional outbox.
+
 <a id="release-4-9-0"></a>
 
 ## 4.9.0

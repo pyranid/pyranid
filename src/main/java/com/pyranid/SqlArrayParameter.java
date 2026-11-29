@@ -17,8 +17,11 @@
 package com.pyranid;
 
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -30,7 +33,8 @@ import java.util.Optional;
  * <p>
  * You may determine available {@code baseTypeName} values for your database by examining metadata exposed via {@link Database#readDatabaseMetaData(DatabaseMetaDataReader)}.
  * <p>
- * Standard instances may be constructed via {@link Parameters#sqlArrayOf(String, Object[])} and {@link Parameters#sqlArrayOf(String, List)}.
+ * Standard instances may be constructed via {@link Parameters#sqlArrayOf(String, Object[])},
+ * {@link Parameters#sqlArrayOf(String, List)}, or {@link Parameters#sqlArrayOf(String, Class, List)}.
  * A null element container represents SQL NULL, distinct from an empty array. On PostgreSQL the default binder
  * asks the driver to resolve the element's actual array type, preserving typed nulls without column context.
  * Type-name syntax remains driver-specific; for PostgreSQL typed nulls supply the element name, such as
@@ -62,10 +66,25 @@ public interface SqlArrayParameter<E> {
 	String getBaseTypeName();
 
 	/**
-	 * Gets the elements of this SQL ARRAY.
+	 * Gets the elements of this SQL ARRAY. The array and class-token factories preserve the supplied
+	 * component type. The list-only factory infers a homogeneous component class when possible and
+	 * otherwise returns an {@code Object[]}. {@link #getElementList()} works for either representation.
 	 *
 	 * @return the elements of this SQL ARRAY
 	 */
 	@NonNull
-	Optional<E[]> getElements();
+	Optional<@Nullable E @NonNull []> getElements();
+
+	/**
+	 * Returns an unmodifiable snapshot of the element references. A caller sharing mutable elements
+	 * between threads must coordinate access to those elements. SQL NULL, empty arrays, and null
+	 * elements remain distinct. This accessor also works with the list factory's erased array type.
+	 *
+	 * @return the elements, or empty for a SQL NULL array
+	 * @since 4.10.0
+	 */
+	@NonNull
+	default Optional<@NonNull List<@Nullable E>> getElementList() {
+		return getElements().map(elements -> Collections.unmodifiableList(Arrays.asList(elements.clone())));
+	}
 }

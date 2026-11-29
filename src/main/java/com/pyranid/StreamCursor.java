@@ -48,6 +48,9 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 	@Nullable
 	private ResultSet resultSet;
 	private boolean closed;
+	private boolean cursorClosed;
+	@Nullable
+	private Throwable cursorCleanupFailure;
 	private boolean hasNextEvaluated;
 	private boolean hasNext;
 	@Nullable
@@ -120,6 +123,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 
 				startTime = nanoTime();
 				try {
+					this.lease.checkSqliteTransaction();
 					this.resultSet = this.preparedStatement.executeQuery();
 				} finally {
 					this.executionDuration = Duration.ofNanos(nanoTime() - startTime);
@@ -162,7 +166,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 
 	@Override
 	public boolean hasNext() {
-		if (this.closed)
+		if (this.cursorClosed)
 			return false;
 
 		if (!this.hasNextEvaluated) {
@@ -176,7 +180,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 				this.hasNextEvaluated = true;
 				if (!this.hasNext) {
 					this.exhausted = true;
-					close();
+					closeCursor();
 				}
 			} catch (SQLException e) {
 				DatabaseException wrapped = databaseExceptionWithStatementContext(this.statementContext, e);
@@ -226,7 +230,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			return value;
 		} catch (SQLException e) {
 			DatabaseException wrapped = databaseExceptionWithStatementContext(this.statementContext,
-					format("Unable to map JDBC %s row to %s", ResultSet.class.getSimpleName(), this.statementContext.getResultSetRowType().get()), e);
+					this.statementContext.rowMappingFailureMessage(), e);
 			this.exception = wrapped;
 			this.thrown = wrapped;
 			this.lease.recordFailure(wrapped);
@@ -250,7 +254,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			throw e;
 		} catch (Error e) {
 			this.exception = databaseExceptionWithStatementContext(this.statementContext,
-					format("Unable to map JDBC %s row to %s", ResultSet.class.getSimpleName(), this.statementContext.getResultSetRowType().get()), e);
+					this.statementContext.rowMappingFailureMessage(), e);
 			this.thrown = e;
 			this.lease.recordFailure(e);
 			this.iterationThrowable = e;
@@ -265,37 +269,61 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 		this.lease.recordFailure(throwable);
 	}
 
+	// User-supplied Stream.onClose handlers run after the application callback can return successfully.
+	void recordStreamCloseFailureIfPending(Throwable failure) {
+		if (!this.closed && this.callbackThrowable == null) callbackFailed(failure);
+	}
+
+	// A standalone PostgreSQL stream owns a transaction through the callback and its close handlers.
+	// Return the cursor resources promptly, retaining only the connection needed for commit or rollback.
+	void closeCursor() {
+		if (!this.databaseStreamState.isManagedTransactionStarted()) {
+			close();
+			return;
+		}
+		closeCursorResources();
+		if (this.cursorCleanupFailure != null) close();
+	}
+
+	private void closeCursorResources() {
+		if (this.cursorClosed) return;
+		this.lease.assertCloseThread();
+		this.cursorClosed = true;
+		Throwable cleanupFailure = null;
+		if (this.resultSet != null) {
+			try {
+				this.resultSet.close();
+			} catch (Throwable cleanupException) {
+				cleanupFailure = appendCleanupFailure(cleanupFailure, cleanupException);
+			}
+		}
+
+		if (this.preparedStatement != null) {
+			try {
+				this.preparedStatement.close();
+			} catch (Throwable cleanupException) {
+				cleanupFailure = appendCleanupFailure(cleanupFailure, cleanupException);
+			}
+		}
+
+		// After the cursor and statement, never before: a streamed execution is still consuming the values it
+		// was given as parameters while it delivers rows.
+		cleanupFailure = closeStatementContextResources(this.statementContext, cleanupFailure);
+		this.resultSet = null;
+		this.preparedStatement = null;
+		this.cursorCleanupFailure = cleanupFailure;
+	}
+
 	@Override
 	public void close() {
-		if (this.closed)
-			return;
-
+		if (this.closed) return;
 		this.lease.assertCloseThread();
-
 		this.closed = true;
 		Throwable cleanupFailure = null;
 
 		try {
-			if (this.resultSet != null) {
-				try {
-					this.resultSet.close();
-				} catch (Throwable cleanupException) {
-					cleanupFailure = appendCleanupFailure(cleanupFailure, cleanupException);
-				}
-			}
-
-			if (this.preparedStatement != null) {
-				try {
-					this.preparedStatement.close();
-				} catch (Throwable cleanupException) {
-					cleanupFailure = appendCleanupFailure(cleanupFailure, cleanupException);
-				}
-			}
-
-			// After the cursor and statement, never before: a streamed execution is still consuming the values it
-			// was given as parameters while it delivers rows.
-			cleanupFailure = closeStatementContextResources(this.statementContext, cleanupFailure);
-
+			closeCursorResources();
+			cleanupFailure = this.cursorCleanupFailure;
 			cleanupFailure = completeDialectStreamingConnectionIfNeeded(cleanupFailure);
 
 		} finally {
@@ -364,7 +392,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 		if (this.connection == null)
 			return cleanupFailure;
 
-		boolean streamSucceeded = this.thrown == null && this.exception == null && this.callbackThrowable == null && !this.openFailed;
+		boolean streamSucceeded = cleanupFailure == null && this.thrown == null && this.exception == null && this.callbackThrowable == null && !this.openFailed;
 		cleanupFailure = this.databaseStreamDialect.completeStreamingConnection(requireNonNull(this.connection),
 				this.databaseStreamState, streamSucceeded, cleanupFailure);
 

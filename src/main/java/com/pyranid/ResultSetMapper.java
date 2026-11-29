@@ -90,14 +90,6 @@ public interface ResultSetMapper {
 	Integer DEFAULT_PLAN_CACHE_CAPACITY = 1024;
 
 	/**
-	 * Retained for source and binary compatibility. Preferred custom column mappers are not cached.
-	 *
-	 * @deprecated this value has no effect and will be removed in 5.0.0
-	 */
-	@Deprecated(since = "4.5.0", forRemoval = true)
-	int DEFAULT_PREFERRED_COLUMN_MAPPER_CACHE_CAPACITY = 256;
-
-	/**
 	 * Acquires a builder with the locale used for non-ASCII case normalization of JDBC column names.
 	 * ASCII letters are folded independently of locale before locale-sensitive lowercasing.
 	 *
@@ -328,24 +320,6 @@ public interface ResultSetMapper {
 		public Builder unboundedLobMaterialization() {
 			this.maxLobBytes = null;
 			this.maxLobCharacters = null;
-			return this;
-		}
-
-		/**
-		 * Retained for source and binary compatibility. This setting has no effect.
-		 * <p>
-		 * Pyranid always evaluates applicable custom column mappers in their configured priority order. This method is
-		 * deprecated and will be removed in 5.0.0.
-		 *
-		 * @param preferredColumnMapperCacheCapacity ignored compatibility value; must be greater than or equal to {@code 0}
-		 * @return this {@code Builder}, for chaining
-		 */
-		@Deprecated(since = "4.5.0", forRemoval = true)
-		@NonNull
-		public Builder preferredColumnMapperCacheCapacity(@NonNull Integer preferredColumnMapperCacheCapacity) {
-			requireNonNull(preferredColumnMapperCacheCapacity);
-			if (preferredColumnMapperCacheCapacity < 0)
-				throw new IllegalArgumentException("Preferred column mapper cache capacity must be >= 0");
 			return this;
 		}
 

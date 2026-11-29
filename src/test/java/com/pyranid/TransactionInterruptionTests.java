@@ -134,9 +134,9 @@ class TransactionInterruptionTests {
 	void interruptedEntryStillAllowsInitialSuccessfulOperation() {
 		Thread.currentThread().interrupt();
 		RetryPolicy policy = RetryPolicy.ofMaxAttempts(2, RetryPolicy.Backoff.fixed(Duration.ZERO), failure -> true);
-		TransactionRetryResult<String> result = executor(delay -> fail()).execute(policy, () -> Optional.of("completed"));
-		assertEquals(Optional.of("completed"), result.getValue());
-		assertEquals(1, result.getAttemptCount());
+		var result = executor(delay -> fail()).execute(policy, () -> Optional.of("completed"));
+		assertEquals(Optional.of("completed"), result.value());
+		assertEquals(1, 1 + result.priorFailures().size());
 		assertTrue(Thread.currentThread().isInterrupted());
 	}
 

@@ -45,7 +45,7 @@ class PostgresStreamCleanupIdentityTests {
 	}
 
 	@Test
-	void sharedResourceAndCommitFailureStillAbortsAndCloses() {
+	void failedResourceCleanupRollsBackAndSharedRollbackFailureStillAbortsAndCloses() {
 		for (Throwable shared : List.of(new SQLException("connection lost", "08006"), new AssertionError("driver failed"))) {
 			Fixture fixture = new Fixture(shared);
 			Throwable thrown = assertThrows(Throwable.class,
@@ -53,7 +53,7 @@ class PostgresStreamCleanupIdentityTests {
 			if (shared instanceof Error) assertSame(shared, thrown);
 			else assertSame(shared, thrown.getCause());
 			assertArrayEquals(new Throwable[0], shared.getSuppressed());
-			assertEquals(List.of("resultSet.close", "statement.close", "commit", "abort", "connection.close"), fixture.cleanup);
+			assertEquals(List.of("resultSet.close", "statement.close", "rollback", "abort", "connection.close"), fixture.cleanup);
 		}
 	}
 

@@ -152,6 +152,18 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 	}
 
 	@Test
+	public void testReturningRowProjections() {
+		Database db = database();
+		recreateTable(db, "returning_projection", "CREATE TABLE returning_projection (n INTEGER PRIMARY KEY)");
+		RowMapper<Long> projected = row -> row.as(Long.class).map(n -> n + 10);
+		Assertions.assertEquals(11L, db.query("INSERT INTO returning_projection VALUES (1) RETURNING n")
+				.executeForObject(projected).orElseThrow());
+		List<Long> updated = db.query("INSERT INTO returning_projection VALUES (2), (3) RETURNING n")
+				.executeForList(projected);
+		Assertions.assertEquals(List.of(12L, 13L), updated.stream().sorted().toList());
+	}
+
+	@Test
 	public void testSqliteUuidTextRoundTrip() {
 		Database db = database();
 		String table = "pyranid_sqlite_uuid_items";

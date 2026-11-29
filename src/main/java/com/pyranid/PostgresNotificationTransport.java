@@ -87,16 +87,8 @@ final class PostgresNotificationTransport implements NotificationTransport {
 		Statement statement = this.connection.createStatement();
 		Throwable primary = null;
 		try {
-			for (String channel : channels) {
-				try {
-					statement.execute("LISTEN " + quotedIdentifier(channel));
-				} catch (SQLException failure) {
-					// Keep capability classification scoped to the server execution. In particular, a failure
-					// from Statement.close() must remain an ordinary JDBC cleanup failure.
-					statementFailureObserver.accept(failure);
-					throw failure;
-				}
-			}
+			for (String channel : channels)
+				executeNotificationStatement(statement, "LISTEN " + quotedIdentifier(channel), statementFailureObserver);
 		} catch (SQLException | RuntimeException | Error failure) {
 			primary = failure;
 			throw failure;
@@ -106,16 +98,26 @@ final class PostgresNotificationTransport implements NotificationTransport {
 	}
 
 	@Override
-	public void unlistenAll() throws SQLException {
+	public void unlistenAll(@NonNull Consumer<? super SQLException> statementFailureObserver) throws SQLException {
 		Statement statement = this.connection.createStatement();
 		Throwable primary = null;
 		try {
-			statement.execute("UNLISTEN *");
+			executeNotificationStatement(statement, "UNLISTEN *", statementFailureObserver);
 		} catch (SQLException | RuntimeException | Error failure) {
 			primary = failure;
 			throw failure;
 		} finally {
 			JdbcResources.close(statement, primary);
+		}
+	}
+
+	private static void executeNotificationStatement(Statement statement, String sql,
+			Consumer<? super SQLException> statementFailureObserver) throws SQLException {
+		try {
+			statement.execute(sql);
+		} catch (SQLException failure) {
+			statementFailureObserver.accept(failure);
+			throw failure;
 		}
 	}
 
@@ -129,7 +131,7 @@ final class PostgresNotificationTransport implements NotificationTransport {
 			} catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError failure) {
 				// Legacy wrappers may not expose JDBC 4.1 network-timeout support. Cleanup remains compatible,
 				// but cannot apply the defensive timeout cap when capability discovery itself is unsupported.
-				unlistenAll();
+				unlistenAll(ignored -> {});
 				return;
 			}
 
@@ -144,13 +146,13 @@ final class PostgresNotificationTransport implements NotificationTransport {
 				} catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError failure) {
 					// An explicit capability failure from the initial guard installation occurs before the
 					// timeout is mutated. Fall back to the same cleanup available to legacy JDBC wrappers.
-					unlistenAll();
+					unlistenAll(ignored -> {});
 					return;
 				}
 			}
 
 			// unlistenAll() returns only after both statement execution and statement close succeed.
-			unlistenAll();
+			unlistenAll(ignored -> {});
 
 			if (timeoutChanged)
 				this.connection.setNetworkTimeout(Runnable::run, originalTimeout);

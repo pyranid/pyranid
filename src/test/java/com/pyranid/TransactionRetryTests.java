@@ -59,6 +59,8 @@ public class TransactionRetryTests {
 
 		Assertions.assertEquals(Optional.of("success"), result.getValue());
 		Assertions.assertEquals(List.of(firstFailure), result.getFailures());
+		Assertions.assertEquals(TransactionResult.COMMITTED, result.getCompletion().getResult());
+		Assertions.assertEquals(transactionIds.get(1), result.getCompletion().getTransactionId());
 		Assertions.assertEquals(2, result.getAttemptCount());
 		Assertions.assertTrue(result.wasRetried());
 		Assertions.assertThrows(UnsupportedOperationException.class, () ->
@@ -67,6 +69,23 @@ public class TransactionRetryTests {
 		Assertions.assertEquals(2, transactionIds.size());
 		Assertions.assertNotEquals(transactionIds.get(0), transactionIds.get(1),
 				"Each retry attempt should use a fresh Transaction");
+	}
+
+	@Test
+	public void retryResultExposesRollbackOnlyFinalAttemptAndPreservesTheReturnedValue() {
+		Database database = database("retry_rollback_value");
+		List<TransactionCompletion> observed = new ArrayList<>();
+		TransactionOptions options = TransactionOptions.withIsolation(TransactionIsolation.DEFAULT)
+				.completionObserver(observed::add).build();
+		TransactionRetryResult<String> result = database.transactionWithRetry(retryPolicy(2), options, () -> {
+			database.query("VALUES (1)").fetchObject(Integer.class);
+			database.currentTransaction().orElseThrow().setRollbackOnly(true);
+			return Optional.of("attempted");
+		});
+		Assertions.assertEquals(Optional.of("attempted"), result.getValue());
+		Assertions.assertEquals(TransactionResult.ROLLED_BACK, result.getCompletion().getResult());
+		Assertions.assertSame(observed.get(0), result.getCompletion());
+		Assertions.assertEquals(1, result.getAttemptCount());
 	}
 
 	@Test

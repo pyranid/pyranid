@@ -26,7 +26,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.time.ZoneId;
-import java.util.List;
 import java.util.UUID;
 
 /**
@@ -35,11 +34,6 @@ import java.util.UUID;
 interface DatabaseDialect {
 	@NonNull
 	DatabaseNotificationSupport notificationSupport();
-
-	@NonNull
-	List<String> sqlFragmentsForOperators(@NonNull Boolean hasQuestionMarkOperators,
-																				@NonNull List<String> sqlFragments,
-																				@NonNull List<@NonNull List<@NonNull Integer>> questionMarkOperatorFragmentIndexes);
 
 	@NonNull
 	Boolean supportsSqlArray();

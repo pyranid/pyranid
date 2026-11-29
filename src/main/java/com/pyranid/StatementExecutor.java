@@ -112,12 +112,12 @@ final class StatementExecutor {
 	}
 
 	<T> Optional<T> queryForObject(@NonNull Statement statement,
-																				 @NonNull Class<T> resultSetRowType,
+																				 @Nullable Class<T> resultSetRowType,
 																				 @Nullable PreparedStatementCustomizer preparedStatementCustomizer,
 																				 StatementContext.@Nullable SpiOverrides spiOverrides,
 																				 Object @Nullable ... parameters) {
 		requireNonNull(statement);
-		requireNonNull(resultSetRowType);
+		if (spiOverrides == null || spiOverrides.projection() == null) requireNonNull(resultSetRowType);
 
 		ResultHolder<Optional<T>> resultHolder = new ResultHolder<>();
 		StatementContext<T> statementContext = StatementContext.<T>with(statement, this.database)
@@ -148,7 +148,7 @@ final class StatementExecutor {
 						result = Optional.ofNullable(value);
 					} catch (SQLException e) {
 						throw databaseExceptionWithStatementContext(statementContext,
-								format("Unable to map JDBC %s row to %s", ResultSet.class.getSimpleName(), statementContext.getResultSetRowType().get()), e);
+								statementContext.rowMappingFailureMessage(), e);
 					}
 
 					if (resultSet.next())
@@ -213,12 +213,12 @@ final class StatementExecutor {
 	}
 
 	<T> List<@Nullable T> queryForList(@NonNull Statement statement,
-																						 @NonNull Class<T> resultSetRowType,
+																						 @Nullable Class<T> resultSetRowType,
 																						 @Nullable PreparedStatementCustomizer preparedStatementCustomizer,
 																						 StatementContext.@Nullable SpiOverrides spiOverrides,
 																						 Object @Nullable ... parameters) {
 		requireNonNull(statement);
-		requireNonNull(resultSetRowType);
+		if (spiOverrides == null || spiOverrides.projection() == null) requireNonNull(resultSetRowType);
 
 		List<T> list = new ArrayList<>();
 		StatementContext<T> statementContext = StatementContext.<T>with(statement, this.database)
@@ -245,7 +245,7 @@ final class StatementExecutor {
 						list.add(listElement);
 					} catch (SQLException e) {
 						throw databaseExceptionWithStatementContext(statementContext,
-								format("Unable to map JDBC %s row to %s", ResultSet.class.getSimpleName(), statementContext.getResultSetRowType().get()), e);
+								statementContext.rowMappingFailureMessage(), e);
 					}
 				}
 
@@ -267,14 +267,14 @@ final class StatementExecutor {
 
 	@Nullable
 	<T, R> R queryForStream(@NonNull Statement statement,
-																	@NonNull Class<T> resultSetRowType,
+																	@Nullable Class<T> resultSetRowType,
 																	@Nullable PreparedStatementCustomizer preparedStatementCustomizer,
 																	boolean queryFetchSizeConfigured,
 																	@NonNull Function<Stream<@Nullable T>, R> streamFunction,
 																	StatementContext.@Nullable SpiOverrides spiOverrides,
 																	Object @Nullable ... parameters) {
 		requireNonNull(statement);
-		requireNonNull(resultSetRowType);
+		if (spiOverrides == null || spiOverrides.projection() == null) requireNonNull(resultSetRowType);
 		requireNonNull(streamFunction);
 
 		StatementContext<T> statementContext = StatementContext.<T>with(statement, this.database)
@@ -287,9 +287,9 @@ final class StatementExecutor {
 		StreamCursor<T> iterator = new StreamCursor<>(this, statementContext, parametersAsList,
 				preparedStatementCustomizer, queryFetchSizeConfigured);
 
-		try {
+		try (iterator) {
 			try (Stream<@Nullable T> stream = StreamSupport.stream(Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED), false)
-					.onClose(iterator::close)) {
+					.onClose(iterator::closeCursor)) {
 				try {
 					return streamFunction.apply(stream);
 				} catch (Throwable throwable) {
@@ -300,6 +300,9 @@ final class StatementExecutor {
 						throw error;
 					throw new RuntimeException(throwable);
 				}
+			} catch (Throwable failure) {
+				iterator.recordStreamCloseFailureIfPending(failure);
+				throw failure;
 			}
 		} finally {
 			iterator.emitTerminalMetrics();
@@ -591,12 +594,12 @@ final class StatementExecutor {
 	}
 
 	<T> Optional<T> executeForObject(@NonNull Statement statement,
-																					 @NonNull Class<T> resultSetRowType,
+																					 @Nullable Class<T> resultSetRowType,
 																					 @Nullable PreparedStatementCustomizer preparedStatementCustomizer,
 																					 StatementContext.@Nullable SpiOverrides spiOverrides,
 																					 Object @Nullable ... parameters) {
 		requireNonNull(statement);
-		requireNonNull(resultSetRowType);
+		if (spiOverrides == null || spiOverrides.projection() == null) requireNonNull(resultSetRowType);
 
 		// Ultimately we just delegate to queryForObject.
 		// Having `executeForList` is to allow for users to explicitly express intent
@@ -650,12 +653,12 @@ final class StatementExecutor {
 	}
 
 	<T> List<@Nullable T> executeForList(@NonNull Statement statement,
-																							 @NonNull Class<T> resultSetRowType,
+																							 @Nullable Class<T> resultSetRowType,
 																							 @Nullable PreparedStatementCustomizer preparedStatementCustomizer,
 																							 StatementContext.@Nullable SpiOverrides spiOverrides,
 																							 Object @Nullable ... parameters) {
 		requireNonNull(statement);
-		requireNonNull(resultSetRowType);
+		if (spiOverrides == null || spiOverrides.projection() == null) requireNonNull(resultSetRowType);
 
 		// Ultimately we just delegate to queryForList.
 		// Having `executeForList` is to allow for users to explicitly express intent
@@ -898,6 +901,8 @@ final class StatementExecutor {
 	private List<Long> executePreparedStatementBatch(@NonNull PreparedStatement preparedStatement, @NonNull StatementContext<?> statementContext) throws SQLException {
 		requireNonNull(preparedStatement);
 
+		// A custom binder can handle a SQLite rollback inside any chunk.
+		JdbcCallbackContext.checkSqliteTransaction();
 		DatabaseOperationSupportStatus executeLargeBatchSupported = getExecuteLargeBatchSupported();
 
 		// Use the appropriate "large" value if we know it.
@@ -1106,6 +1111,7 @@ final class StatementExecutor {
 
 					DatabaseOperationTiming timing = new DatabaseOperationTiming();
 					try {
+						lease.checkSqliteTransaction();
 						DatabaseOperationResult databaseOperationResult = databaseOperation.perform(preparedStatement, timing);
 						executionDuration = databaseOperationResult.getExecutionDuration().orElse(null);
 						resultSetMappingDuration = databaseOperationResult.getResultSetMappingDuration().orElse(null);
@@ -1199,6 +1205,15 @@ final class StatementExecutor {
 
 	@NonNull
 	<T> Optional<T> mapResultSetRow(@NonNull StatementContext<T> context, @NonNull ResultSet resultSet) throws SQLException {
+		RowProjection<T> projection = context.rowProjection();
+		if (projection != null) {
+			JdbcCallbackContext.requireValidation();
+			try {
+				return projection.map(context, resultSet, this);
+			} catch (RuntimeException failure) {
+				throw databaseExceptionWithStatementContext(context, failure);
+			}
+		}
 		ResultSetMapper mapper = resultSetMapperFor(context);
 		if (!(mapper instanceof DefaultResultSetMapper)) JdbcCallbackContext.requireValidation();
 		return mapper.map(context, resultSet, context.getResultSetRowType().orElseThrow(), getInstanceProvider());

@@ -97,16 +97,63 @@ public final class Parameters {
 	 * For non-SQL array binding where you need to preserve the Java element type for custom binders,
 	 * use {@link #arrayOf(Class, Object)} instead.
 	 *
-	 * @param baseTypeName the SQL ARRAY element type, e.g. {@code "text"}, {@code "uuid"}, {@code "float4"}, {@code "float8"} ...
+	 * <p>
+	 * When every non-null element has the same runtime class, that class is the component type of the
+	 * returned array. Empty, all-null and mixed-class lists use {@code Object[]}. Use
+	 * {@link SqlArrayParameter#getElementList()} for any list, or {@link #sqlArrayOf(String, Class, List)}
+	 * when the returned array must have a declared component type.
+	 *
+	 * @param baseTypeName the SQL element type name
 	 * @param list         the list whose elements will be used to populate the SQL ARRAY
 	 * @param <E>          the element type of the Java list ({@code List<E>}); each element must be bindable to {@code baseTypeName} by the active {@link PreparedStatementBinder}.
 	 * @return a SQL ARRAY parameter for the given list
 	 */
 	@NonNull
-	public static <E> SqlArrayParameter<E> sqlArrayOf(@NonNull String baseTypeName,
-																										@Nullable List<E> list) {
+	public static <E extends @Nullable Object> SqlArrayParameter<@NonNull E> sqlArrayOf(@NonNull String baseTypeName,
+														@Nullable List<E> list) {
 		requireNonNull(baseTypeName);
-		return new DefaultSqlArrayParameter(baseTypeName, list == null ? null : list.toArray());
+		if (list == null) return new DefaultSqlArrayParameter<>(baseTypeName, null);
+		Object[] snapshot = list.toArray();
+		Class<?> component = null;
+		for (Object element : snapshot) {
+			if (element == null) continue;
+			if (component == null) component = element.getClass();
+			else if (component != element.getClass()) {
+				component = Object.class;
+				break;
+			}
+		}
+		if (component != null && component != Object.class) {
+			Object[] typed = (Object[]) Array.newInstance(component, snapshot.length);
+			System.arraycopy(snapshot, 0, typed, 0, snapshot.length);
+			snapshot = typed;
+		}
+		// The legacy signature has no element token for an empty or heterogeneous list.
+		@SuppressWarnings("unchecked")
+		E[] elements = (E[]) snapshot;
+		return new DefaultSqlArrayParameter<>(baseTypeName, elements);
+	}
+
+	/**
+	 * Creates a SQL array with a reified Java component type, including for empty and all-null lists.
+	 *
+	 * @param baseTypeName database-specific SQL element type name
+	 * @param elementType Java reference element class
+	 * @param elements elements, or {@code null} for a SQL NULL array
+	 * @param <E> Java element type
+	 * @return a SQL array parameter whose {@link SqlArrayParameter#getElements()} returns the declared array type
+	 * @since 4.10.0
+	 */
+	@NonNull
+	public static <E> SqlArrayParameter<E> sqlArrayOf(@NonNull String baseTypeName, @NonNull Class<E> elementType,
+			@Nullable List<? extends @Nullable E> elements) {
+		requireNonNull(baseTypeName);
+		requireNonNull(elementType);
+		if (elementType.isPrimitive())
+			throw new IllegalArgumentException("SQL array elementType must be a Java reference type");
+		@SuppressWarnings("unchecked")
+		E[] array = elements == null ? null : elements.toArray(length -> (E[]) Array.newInstance(elementType, length));
+		return new DefaultSqlArrayParameter<>(baseTypeName, array);
 	}
 
 	/**
@@ -136,9 +183,9 @@ public final class Parameters {
 	 */
 	@NonNull
 	public static <E> SqlArrayParameter<E> sqlArrayOf(@NonNull String baseTypeName,
-																		E @Nullable [] array) {
+																		@Nullable E @Nullable [] array) {
 		requireNonNull(baseTypeName);
-		return new DefaultSqlArrayParameter(baseTypeName, array);
+		return new DefaultSqlArrayParameter<>(baseTypeName, array);
 	}
 
 	/**
@@ -204,14 +251,14 @@ public final class Parameters {
 	 * @since 3.0.0
 	 */
 	@ThreadSafe
-	static class DefaultSqlArrayParameter implements SqlArrayParameter {
+	static class DefaultSqlArrayParameter<E> implements SqlArrayParameter<E> {
 		@NonNull
 		private final String baseTypeName; // e.g. "text", "uuid", "integer", ...
 		@Nullable
-		private final Object @Nullable [] elements;
+		private final E @Nullable [] elements;
 
 		DefaultSqlArrayParameter(@NonNull String baseTypeName,
-														 Object @Nullable [] elements) {
+														 @Nullable E @Nullable [] elements) {
 			requireNonNull(baseTypeName);
 
 			this.baseTypeName = baseTypeName;
@@ -237,7 +284,7 @@ public final class Parameters {
 		 */
 		@NonNull
 		@Override
-		public Optional<Object[]> getElements() {
+		public Optional<@Nullable E @NonNull []> getElements() {
 			// Defensive copy
 			return this.elements == null ? Optional.empty() : Optional.of(this.elements.clone());
 		}

@@ -25,6 +25,9 @@ class MySqlLexicalIT {
 	@Test
 	void defaultDoubleQuotedStringsPreserveEscapesAndLiteralParameterText() { SqlCompilerIntegrationSupport.verifyMySqlQuotes(source(), DatabaseType.MYSQL); }
 
+	@Test
+	void doubleDashCanSubtractANegativeParameter() { SqlCompilerIntegrationSupport.verifyMySqlDoubleDash(source(), DatabaseType.MYSQL); }
+
 	private static DataSource source() {
 		return new AbstractPortableJdbcIntegrationTests.DriverManagerDataSource(DATABASE.getJdbcUrl(), DATABASE.getUsername(), DATABASE.getPassword());
 	}

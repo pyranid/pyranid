@@ -92,7 +92,7 @@ public class ParsedSqlCacheBenchmark {
 
 	@Benchmark
 	public SqlCompiler.ParsedSql parseOnly() {
-		return SqlCompiler.parseNamedParameterSql(SQL);
+		return SqlCompiler.parseNamedParameterSql(SQL, DatabaseType.POSTGRESQL);
 	}
 
 	@Benchmark

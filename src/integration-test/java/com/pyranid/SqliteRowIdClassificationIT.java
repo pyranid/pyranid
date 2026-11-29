@@ -12,8 +12,13 @@ import org.sqlite.SQLiteDataSource;
 import org.sqlite.SQLiteErrorCode;
 import org.sqlite.SQLiteException;
 
+import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.sql.BatchUpdateException;
+import java.sql.Connection;
+import java.sql.Savepoint;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.UUID;
@@ -75,6 +80,84 @@ class SqliteRowIdClassificationIT {
 	}
 
 	@Test
+	void implicitRollbackRejectsLaterWritesIncludingAfterHandledRawFailures() {
+		for (boolean raw : List.of(false, true)) {
+			Database database = database();
+			database.query("CREATE TABLE entries (value INTEGER UNIQUE ON CONFLICT ROLLBACK)").execute();
+			database.query("INSERT INTO entries VALUES (1)").execute();
+			var outcome = database.transactionWithOutcome(() -> {
+				database.query("INSERT INTO entries VALUES (2)").execute();
+				if (raw) {
+					database.useRawConnection(connection -> {
+						try (var statement = connection.createStatement()) {
+							assertThrows(SQLException.class, () -> statement.executeUpdate("INSERT INTO entries VALUES (1)"));
+							assertThrows(DatabaseException.class, () -> statement.executeUpdate("INSERT INTO entries VALUES (5)"));
+						}
+						return java.util.Optional.empty();
+					});
+				} else {
+					assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (1)").execute());
+				}
+				assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (3)").execute());
+			});
+			assertTrue(outcome.getFailure().isPresent());
+			assertNotEquals(TransactionResult.COMMITTED, outcome.getResult());
+			assertEquals(List.of(1), database.query("SELECT value FROM entries ORDER BY value").fetchList(Integer.class));
+		}
+	}
+
+	@Test
+	void rollbackHandledByCustomizerCannotAutocommitThePendingStatement() {
+		for (String mode : List.of("update", "stream", "batch")) {
+			Database database = database();
+			database.query("CREATE TABLE entries (value INTEGER UNIQUE ON CONFLICT ROLLBACK)").execute();
+			database.query("INSERT INTO entries VALUES (1)").execute();
+			var outcome = database.transactionWithOutcome(() -> {
+				String sql = "INSERT INTO entries VALUES (:n)" + (mode.equals("stream") ? " RETURNING value" : "");
+				Query query = database.query(sql).customize((context, prepared) -> {
+					try (var other = prepared.getConnection().createStatement()) {
+						assertThrows(SQLException.class, () -> other.execute("INSERT INTO entries VALUES (1)"));
+					}
+				});
+				assertThrows(DatabaseException.class, () -> {
+					switch (mode) {
+						case "update" -> query.bind("n", 2).execute();
+						case "stream" -> query.bind("n", 2).fetchStream(Integer.class, rows -> rows.toList());
+						case "batch" -> query.batchChunkSize(1).executeBatch(List.of(java.util.Map.of("n", 2), java.util.Map.of("n", 3)));
+					}
+				});
+			});
+			assertTrue(outcome.getFailure().isPresent());
+			assertEquals(List.of(1), database.query("SELECT value FROM entries ORDER BY value").fetchList(Integer.class));
+		}
+	}
+
+	@Test
+	void opaqueConnectionsFenceJdbcFailuresButSupportAcknowledgedSavepointRecovery() {
+		Database database = database(true);
+		database.query("CREATE TABLE entries (value INTEGER UNIQUE)").execute();
+		database.query("INSERT INTO entries VALUES (1)").execute();
+		database.transaction(() -> {
+			database.query("INSERT INTO entries VALUES (2)").execute();
+			Transaction tx = database.currentTransaction().orElseThrow();
+			Savepoint savepoint = tx.createSavepoint();
+			assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (1)").execute());
+			assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (3)").execute());
+			tx.rollback(savepoint);
+			tx.releaseSavepoint(savepoint);
+			database.query("INSERT INTO entries VALUES (4)").execute();
+		});
+		assertEquals(List.of(1, 2, 4), database.query("SELECT value FROM entries ORDER BY value").fetchList(Integer.class));
+
+		var outcome = database.transactionWithOutcome(() -> {
+			assertThrows(DatabaseException.class, () -> database.query("INSERT OR ROLLBACK INTO entries VALUES (1)").execute());
+			assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (5)").execute());
+		});
+		assertNotEquals(TransactionResult.COMMITTED, outcome.getResult());
+		assertEquals(List.of(1, 2, 4), database.query("SELECT value FROM entries ORDER BY value").fetchList(Integer.class));
+	}
+
+	@Test
 	void realRowIdResultCodesSurviveCauseNextAndCyclicJdbcWrappers() {
 		assertUnique(classify(new SQLiteException("rowid collision", SQLiteErrorCode.SQLITE_CONSTRAINT_ROWID)));
 		assertUnique(classify(new SQLException("wrapper", null, 19,
@@ -129,12 +212,27 @@ class SqliteRowIdClassificationIT {
 		}
 	}
 
-	private Database database() {
+	private Database database() { return database(false); }
+
+	private Database database(boolean opaque) {
 		SQLiteConfig config = new SQLiteConfig();
 		config.enforceForeignKeys(true);
 		SQLiteDataSource source = new SQLiteDataSource(config);
 		source.setUrl("jdbc:sqlite:" + directory.resolve(UUID.randomUUID() + ".db"));
-		return Database.with(source, DatabaseType.SQLITE).build();
+		if (!opaque) return Database.with(source, DatabaseType.SQLITE).build();
+		DataSource wrapper = (DataSource) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{DataSource.class},
+				(ignored, method, args) -> {
+					if (!method.getName().equals("getConnection")) throw new AssertionError(method.getName());
+					Connection connection = source.getConnection();
+					return Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{Connection.class},
+							(proxy, operation, parameters) -> {
+								if (operation.getName().equals("isWrapperFor")) return false;
+								if (operation.getName().equals("unwrap")) throw new SQLException("opaque");
+								try { return operation.invoke(connection, parameters); }
+								catch (InvocationTargetException e) { throw e.getCause(); }
+							});
+				});
+		return Database.with(wrapper, DatabaseType.SQLITE).build();
 	}
 
 	private static List<Row> rows(Database database) {

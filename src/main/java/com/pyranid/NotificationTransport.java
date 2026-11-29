@@ -35,7 +35,8 @@ interface NotificationTransport {
 	void listen(@NonNull Set<@NonNull String> channels,
 			@NonNull Consumer<? super SQLException> statementFailureObserver) throws SQLException;
 
-	void unlistenAll() throws SQLException;
+	/** Removes inherited registrations, reporting only failures from executing the generated SQL. */
+	void unlistenAll(@NonNull Consumer<? super SQLException> statementFailureObserver) throws SQLException;
 
 	void unlistenAllForCleanup() throws SQLException;
 

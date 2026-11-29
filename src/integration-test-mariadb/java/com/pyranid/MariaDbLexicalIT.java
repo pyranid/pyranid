@@ -25,6 +25,9 @@ class MariaDbLexicalIT {
 	@Test
 	void defaultDoubleQuotedStringsPreserveEscapesAndLiteralParameterText() { SqlCompilerIntegrationSupport.verifyMySqlQuotes(source(), DatabaseType.MARIA_DB); }
 
+	@Test
+	void doubleDashCanSubtractANegativeParameter() { SqlCompilerIntegrationSupport.verifyMySqlDoubleDash(source(), DatabaseType.MARIA_DB); }
+
 	private static DataSource source() {
 		return new AbstractPortableJdbcIntegrationTests.DriverManagerDataSource(DATABASE.getJdbcUrl(), DATABASE.getUsername(), DATABASE.getPassword());
 	}

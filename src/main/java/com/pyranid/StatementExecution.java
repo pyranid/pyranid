@@ -110,6 +110,10 @@ final class StatementExecution {
 			this.transaction.get().recordSuspectFailure(failure);
 	}
 
+	void checkSqliteTransaction() {
+		if (this.transaction.isPresent()) this.transaction.get().checkSqliteTransaction();
+	}
+
 	void requireCompletionValidation() {
 		if (this.connection != null && this.transaction.isPresent() && this.locked
 				&& this.lock.isHeldByCurrentThread())

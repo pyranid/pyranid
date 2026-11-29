@@ -295,6 +295,7 @@ public class DatabaseException extends RuntimeException {
 	 * @return a diagnostic description
 	 */
 	@Override
+	@NonNull
 	public String toString() {
 		List<String> components = new ArrayList<>(20);
 

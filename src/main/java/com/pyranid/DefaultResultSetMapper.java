@@ -59,7 +59,10 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalQueries;
 import java.util.ArrayList;
@@ -1187,7 +1190,14 @@ class DefaultResultSetMapper implements ResultSetMapper {
 				|| resultClass == java.sql.Blob.class || resultClass == java.sql.Clob.class || resultClass == java.sql.NClob.class) {
 			value = customRawRead && (resultClass.isArray() || resultClass == List.class || resultClass == Set.class)
 					? customRaw : resultSet.getObject(1);
-		} else if (resultClass == BigDecimal.class || resultClass == BigInteger.class) {
+		} else if (isJavaTimeTarget(resultClass) && isCharacterSqlType(resultSetMetaData.getColumnType(1))) {
+			// Drivers may normalize invalid calendar fields in typed getters. Keep the original text
+			// and use the same strict conversions as record, bean and container targets.
+			value = resultSet.getObject(1);
+		} else if (resultClass == BigInteger.class) {
+			Object raw = resultSet.getObject(1);
+			value = raw == null || raw instanceof Number || raw instanceof String ? raw : resultSet.getBigDecimal(1);
+		} else if (resultClass == BigDecimal.class) {
 			value = resultSet.getBigDecimal(1);
 		} else if (resultClass == Date.class || resultClass == Timestamp.class || resultClass == java.sql.Date.class) {
 			// Preserve the driver's java.time representation until the legacy target's range is checked.
@@ -2099,6 +2109,11 @@ class DefaultResultSetMapper implements ResultSetMapper {
 
 			if (LocalDate.class.isAssignableFrom(targetClass)) {
 				try {
+					if (hasIsoTimestampOffset(string))
+						return offsetDateTimeFromString(string, statementContext)
+								.atZoneSameInstant(statementContext.getTimeZone()).toLocalDate();
+					if (ISO_TIMESTAMP_TEXT_PREFIX.matcher(string.trim()).lookingAt())
+						return localDateTimeFromString(string).toLocalDate();
 					return localDateFromString(string);
 				} catch (DateTimeException | IllegalArgumentException e) {
 					throw new DatabaseException(format("Unable to convert value '%s' to LocalDate", resultSetValue), e);
@@ -2107,6 +2122,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 
 			if (LocalTime.class.isAssignableFrom(targetClass)) {
 				try {
+					if (hasIsoTimeOffset(string)) return OffsetTime.parse(string.trim()).toLocalTime();
 					return localTimeFromString(string);
 				} catch (DateTimeException | IllegalArgumentException e) {
 					throw new DatabaseException(format("Unable to convert value '%s' to LocalTime", resultSetValue), e);
@@ -2123,6 +2139,9 @@ class DefaultResultSetMapper implements ResultSetMapper {
 
 			if (LocalDateTime.class.isAssignableFrom(targetClass)) {
 				try {
+					if (hasIsoTimestampOffset(string))
+						return offsetDateTimeFromString(string, statementContext)
+								.atZoneSameInstant(statementContext.getTimeZone()).toLocalDateTime();
 					return localDateTimeFromString(string);
 				} catch (DateTimeException | IllegalArgumentException e) {
 					throw new DatabaseException(format("Unable to convert value '%s' to LocalDateTime", resultSetValue), e);
@@ -2864,7 +2883,8 @@ class DefaultResultSetMapper implements ResultSetMapper {
 				if (!Double.isFinite(value))
 					throw new DatabaseException(format("Numeric value '%s' is not finite", number));
 
-				return BigDecimal.valueOf(value);
+				// The shortest printable decimal can differ from the exact IEEE integral value.
+				return new BigDecimal(value);
 			}
 
 			return new BigDecimal(number.toString());
@@ -2872,6 +2892,26 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			throw new DatabaseException(format("Unable to interpret numeric value '%s'", number), e);
 		}
 	}
+
+	private static boolean isJavaTimeTarget(Class<?> target) {
+		return target == LocalDate.class || target == LocalTime.class || target == LocalDateTime.class
+				|| target == OffsetTime.class || target == Instant.class || target == OffsetDateTime.class
+				|| target == ZonedDateTime.class;
+	}
+
+	private static boolean isCharacterSqlType(int jdbcType) {
+		return switch (jdbcType) {
+			case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR, Types.LONGNVARCHAR -> true;
+			default -> false;
+		};
+	}
+
+	// JDBC literals allow single-digit fields. Strict resolution prevents invalid fields from rolling over.
+	private static final DateTimeFormatter JDBC_DATE = DateTimeFormatter.ofPattern("uuuu-M-d", Locale.ROOT)
+			.withResolverStyle(ResolverStyle.STRICT);
+	private static final DateTimeFormatter JDBC_TIME = new DateTimeFormatterBuilder().appendPattern("H:m:s")
+			.appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).toFormatter(Locale.ROOT)
+			.withResolverStyle(ResolverStyle.STRICT);
 
 	@NonNull
 	private static LocalDate localDateFromString(@NonNull String value) {
@@ -2881,7 +2921,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		try {
 			return LocalDate.parse(trimmed);
 		} catch (DateTimeParseException ignored) {
-			return java.sql.Date.valueOf(trimmed).toLocalDate();
+			return LocalDate.parse(trimmed, JDBC_DATE);
 		}
 	}
 
@@ -2893,7 +2933,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		try {
 			return LocalTime.parse(trimmed);
 		} catch (DateTimeParseException ignored) {
-			return java.sql.Time.valueOf(trimmed).toLocalTime();
+			return LocalTime.parse(trimmed, JDBC_TIME);
 		}
 	}
 
@@ -2939,14 +2979,11 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		} catch (DateTimeParseException ignored) {
 		}
 
-		if (trimmed.indexOf(' ') >= 0) {
-			try {
-				return LocalDateTime.parse(trimmed.replace(' ', 'T'));
-			} catch (DateTimeParseException ignored) {
-			}
-		}
-
-		return Timestamp.valueOf(trimmed).toLocalDateTime();
+		int separator = trimmed.indexOf(' ');
+		if (separator < 0) separator = trimmed.indexOf('T');
+		if (separator < 0) return localDateFromString(trimmed).atStartOfDay();
+		return LocalDateTime.of(localDateFromString(trimmed.substring(0, separator)),
+				localTimeFromString(trimmed.substring(separator + 1)));
 	}
 
 	@NonNull
@@ -2958,16 +2995,20 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		String normalized = trimmed.replace(' ', 'T');
 
 		try {
-			return Instant.parse(normalized);
-		} catch (DateTimeParseException ignored) {
-		}
-
-		try {
 			return OffsetDateTime.parse(normalized).toInstant();
 		} catch (DateTimeParseException ignored) {
 		}
-		if (hasIsoTimestampOffset(trimmed))
-			throw new DatabaseException("Cannot map malformed explicit-offset timestamp text to Instant");
+		if (hasIsoTimestampOffset(trimmed)) {
+			// Instant has a wider year range than OffsetDateTime, but its parser also silently rolls
+			// 24:00 and leap seconds forward or back. Validate the clock before using that fallback.
+			try {
+				int separator = normalized.toUpperCase(Locale.ROOT).indexOf('T');
+				OffsetTime.parse(normalized.substring(separator + 1));
+				return Instant.parse(normalized);
+			} catch (DateTimeException failure) {
+				throw new DatabaseException("Cannot map malformed explicit-offset timestamp text to Instant", failure);
+			}
+		}
 
 		return localDateTimeFromString(trimmed).atZone(statementContext.getTimeZone()).toInstant();
 	}
@@ -2985,10 +3026,6 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		} catch (DateTimeParseException ignored) {
 		}
 
-		try {
-			return Instant.parse(normalized).atZone(statementContext.getTimeZone()).toOffsetDateTime();
-		} catch (DateTimeParseException ignored) {
-		}
 		if (hasIsoTimestampOffset(trimmed))
 			throw new DatabaseException("Cannot map malformed explicit-offset timestamp text to OffsetDateTime");
 
@@ -3003,20 +3040,12 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		String trimmed = value.trim();
 
 		try {
-			return ZonedDateTime.parse(trimmed);
+			return ZonedDateTime.parse(trimmed.replace(' ', 'T'));
 		} catch (DateTimeParseException ignored) {
 		}
 
-		try {
-			return OffsetDateTime.parse(trimmed).atZoneSameInstant(statementContext.getTimeZone());
-		} catch (DateTimeParseException ignored) {
-		}
-
-		try {
-			return Instant.parse(trimmed).atZone(statementContext.getTimeZone());
-		} catch (DateTimeParseException ignored) {
-		}
-
+		if (hasIsoTimestampOffset(trimmed))
+			return instantFromString(trimmed, statementContext).atZone(statementContext.getTimeZone());
 		return localDateTimeFromString(trimmed).atZone(statementContext.getTimeZone());
 	}
 

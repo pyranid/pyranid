@@ -44,6 +44,11 @@ final class JdbcCallbackContext {
 		return execution == null ? null : execution.prepareCapabilityFailure(failure);
 	}
 
+	static void checkSqliteTransaction() {
+		StatementExecution execution = CURRENT.get();
+		if (execution != null) execution.checkSqliteTransaction();
+	}
+
 	static void recordFailure(Throwable failure) {
 		StatementExecution execution = CURRENT.get();
 		if (execution != null) execution.recordFailure(failure);

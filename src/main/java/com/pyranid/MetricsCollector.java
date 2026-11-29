@@ -362,8 +362,9 @@ public interface MetricsCollector {
 	/**
 	 * Called once when Pyranid starts a statement attempt, before connection acquisition and preparation.
 	 * Each call is paired with exactly one {@link #didExecuteStatement} or {@link #didFailToExecuteStatement},
-	 * including acquisition, preparation and stream-opening failures. A stream's pair ends when its cursor closes,
-	 * including exhaustion or explicit early closure; stream-specific callbacks are additional events.
+	 * including acquisition, preparation and stream-opening failures. A stream usually reports when its cursor
+	 * closes. If a standalone PostgreSQL stream starts a private transaction, statement reporting waits for
+	 * transaction completion and connection release. Stream-specific callbacks are additional events.
 	 *
 	 * @param ctx statement context for the attempt about to begin
 	 */
@@ -373,10 +374,10 @@ public interface MetricsCollector {
 
 	/**
 	 * Called once after a statement executes and maps successfully, at resource closure.
-	 * A stream reports when its cursor closes; a later consumer callback failure is reported by
-	 * {@link #didCloseStream}, rather than changing a statement event already emitted at exhaustion.
-	 * This does not prove a surrounding transaction committed. Non-stream release/parameter-cleanup failures and
-	 * statement-logger failures may still propagate after this event; connection release has its own callbacks.
+	 * For streams, see {@link #willExecuteStatement} for timing. Consumer callback failures are reported by
+	 * {@link #didCloseStream} and can accompany a successful statement event. Use the transaction's completion
+	 * to determine its outcome. Non-stream release or parameter-cleanup failures and statement-logger failures
+	 * may still propagate after this event. Connection release has its own callbacks.
 	 *
 	 * @param ctx          statement context for the executed statement
 	 * @param statementLog diagnostic statement log for the execution

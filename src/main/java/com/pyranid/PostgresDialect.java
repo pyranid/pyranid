@@ -29,10 +29,8 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -74,29 +72,6 @@ final class PostgresDialect extends GenericDialect {
 	@Override
 	public DatabaseNotificationSupport notificationSupport() {
 		return PostgresNotificationSupport.INSTANCE;
-	}
-
-	@NonNull
-	@Override
-	public List<String> sqlFragmentsForOperators(@NonNull Boolean hasQuestionMarkOperators,
-																							 @NonNull List<String> sqlFragments,
-																							 @NonNull List<@NonNull List<@NonNull Integer>> questionMarkOperatorFragmentIndexes) {
-		requireNonNull(hasQuestionMarkOperators);
-		requireNonNull(sqlFragments);
-		requireNonNull(questionMarkOperatorFragmentIndexes);
-
-		if (!hasQuestionMarkOperators)
-			return sqlFragments;
-
-		if (sqlFragments.size() != questionMarkOperatorFragmentIndexes.size())
-			throw new IllegalArgumentException("SQL fragments and question-mark operator indexes must have the same size");
-
-		List<String> postgresqlSqlFragments = new ArrayList<>(sqlFragments.size());
-
-		for (int i = 0; i < sqlFragments.size(); ++i)
-			postgresqlSqlFragments.add(postgresqlSqlFragment(sqlFragments.get(i), questionMarkOperatorFragmentIndexes.get(i)));
-
-		return List.copyOf(postgresqlSqlFragments);
 	}
 
 	@NonNull
@@ -363,32 +338,6 @@ final class PostgresDialect extends GenericDialect {
 	private Throwable addCleanupFailure(@Nullable Throwable cleanupFailure,
 																			@NonNull Throwable cleanupException) {
 		return Database.appendCleanupFailure(cleanupFailure, cleanupException);
-	}
-
-	@NonNull
-	private String postgresqlSqlFragment(@NonNull String sqlFragment,
-																			 @NonNull List<@NonNull Integer> questionMarkOperatorIndexes) {
-		requireNonNull(sqlFragment);
-		requireNonNull(questionMarkOperatorIndexes);
-
-		if (questionMarkOperatorIndexes.isEmpty())
-			return sqlFragment;
-
-		StringBuilder postgresqlSqlFragment = new StringBuilder(sqlFragment.length() + questionMarkOperatorIndexes.size());
-		int previousIndex = 0;
-
-		for (Integer questionMarkOperatorIndex : questionMarkOperatorIndexes) {
-			if (questionMarkOperatorIndex == null || questionMarkOperatorIndex < previousIndex || questionMarkOperatorIndex >= sqlFragment.length()
-					|| sqlFragment.charAt(questionMarkOperatorIndex) != '?')
-				throw new IllegalArgumentException("Invalid question-mark operator index");
-
-			postgresqlSqlFragment.append(sqlFragment, previousIndex, questionMarkOperatorIndex);
-			postgresqlSqlFragment.append("??");
-			previousIndex = questionMarkOperatorIndex + 1;
-		}
-
-		postgresqlSqlFragment.append(sqlFragment, previousIndex, sqlFragment.length());
-		return postgresqlSqlFragment.toString();
 	}
 
 	@Nullable

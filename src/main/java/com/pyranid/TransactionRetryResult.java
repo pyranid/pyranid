@@ -17,7 +17,6 @@
 package com.pyranid;
 
 import org.jspecify.annotations.NonNull;
-import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
 import java.util.List;
@@ -29,7 +28,9 @@ import static java.util.Objects.requireNonNull;
  * Result of a successful {@link Database#transactionWithRetry(RetryPolicy, ReturningTransactionalOperation)} call.
  * <p>
  * Retry methods return this type instead of a bare {@link Optional} so callers can inspect failures that were recovered
- * before the transaction eventually succeeded.
+ * before the final attempt returned normally.
+ * The result container is thread-safe. It retains the callback value and failures by reference.
+ * Callers sharing their mutable state across threads must coordinate access.
  * <p>
  * If retry attempts are exhausted, Pyranid throws the final {@link DatabaseException} instead of returning this type. Prior
  * failed attempts are attached to the thrown exception as suppressed exceptions.
@@ -39,40 +40,45 @@ import static java.util.Objects.requireNonNull;
  */
 @ThreadSafe
 public final class TransactionRetryResult<T> {
-	@Nullable
-	private final T value;
+	@NonNull
+	private final Optional<T> value;
+	@NonNull
+	private final TransactionCompletion completion;
 	@NonNull
 	private final List<@NonNull DatabaseException> failures;
 
-	private TransactionRetryResult(@Nullable T value,
-																 @NonNull List<@NonNull DatabaseException> failures) {
-		requireNonNull(failures);
-
-		this.value = value;
+	TransactionRetryResult(@NonNull Optional<T> value, @NonNull TransactionCompletion completion,
+			@NonNull List<@NonNull DatabaseException> failures) {
+		this.value = requireNonNull(value);
+		this.completion = requireNonNull(completion);
 		this.failures = List.copyOf(failures);
 	}
 
-	@NonNull
-	static <T> TransactionRetryResult<T> of(@NonNull Optional<T> value,
-																					@NonNull List<@NonNull DatabaseException> failures) {
-		requireNonNull(value);
-		requireNonNull(failures);
-
-		return new TransactionRetryResult<>(value.orElse(null), failures);
-	}
-
 	/**
-	 * Gets the value returned by the successful transaction attempt.
+	 * Gets the value returned normally by the final callback, including a rollback-only attempt.
+	 * Check {@link #getCompletion()} before acting on a value that requires commit.
 	 *
-	 * @return successful transaction value, or empty if no value was returned
+	 * @return the final callback value, or empty if no value was returned
 	 */
 	@NonNull
 	public Optional<T> getValue() {
-		return Optional.ofNullable(this.value);
+		return this.value;
 	}
 
 	/**
-	 * Gets the failed attempts that were retried before the transaction eventually succeeded.
+	 * Gets the final attempt's completion. A configured completion observer receives this same instance.
+	 * A normally returning rollback-only attempt has result {@link TransactionResult#ROLLED_BACK}.
+	 *
+	 * @return the final attempt's completion
+	 * @since 4.10.0
+	 */
+	@NonNull
+	public TransactionCompletion getCompletion() {
+		return this.completion;
+	}
+
+	/**
+	 * Gets the failed attempts that were retried before the final attempt returned normally.
 	 * <p>
 	 * Failures are returned in occurrence order. The returned list is immutable.
 	 *

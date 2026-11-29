@@ -19,6 +19,8 @@ Full documentation is available at [https://www.pyranid.com](https://www.pyranid
 
 See the [changelog](CHANGELOG.md) for release notes and upgrade guidance.
 
+See the [4.10.0 release notes](CHANGELOG.md#release-4-10-0) for new APIs and the two deprecated mapper settings to remove when upgrading.
+
 ### Design Goals
 
 * Small codebase
@@ -50,7 +52,7 @@ Java 17+
   <dependency>
   <groupId>com.pyranid</groupId>
   <artifactId>pyranid</artifactId>
-  <version>4.9.0</version>
+  <version>4.10.0</version>
 </dependency>
 ```
 
@@ -66,7 +68,7 @@ Java 8+ (legacy; only critical fixes will be applied)
 
 ### Direct Download
 
-For released builds, you can download the Pyranid jar directly from [Maven Central](https://repo1.maven.org/maven2/com/pyranid/pyranid/4.9.0/pyranid-4.9.0.jar).  No other dependencies are required.
+You can download the Pyranid jar directly from [Maven Central](https://repo1.maven.org/maven2/com/pyranid/pyranid/4.10.0/pyranid-4.10.0.jar). No other dependencies are required.
 
 ## Configuration
 
@@ -242,6 +244,8 @@ Pyranid scans SQL before handing it to JDBC so it can translate named parameters
 
 Unquoted `?` placeholders are rejected for every database type except PostgreSQL's recognized operator forms, including a stray placeholder after an expression such as `'Hello, ' || ?`. The check runs before JDBC acquisition or execution, so positional slots cannot shift named bindings. Question marks inside the dialect's quoted text or comments remain literal text. Use named parameters with `Query`; raw JDBC access retains JDBC's own parameter syntax.
 
+In 4.10.0 each `Database` compiles SQL for its configured dialect. Use `:name` for every application binding. Pyranid rejects SQL that mixes a PostgreSQL or DuckDB native parameter such as `$1` with `:name`. A PostgreSQL or DuckDB `PREPARE` command may still use native markers when Pyranid binds no values. SQLite markers such as `@name`, `$name` and `:1`, and Oracle positional markers such as `:1`, fail during compilation. MySQL and MariaDB recognize `--` as a line comment when the following character is whitespace or a control character. For example, `SELECT 10--:delta` adds the bound value to ten.
+
 PostgreSQL JSONB/hstore `?`, `?|`, and `?&` operators are supported. When the [`Database`](https://javadoc.pyranid.com/com/pyranid/Database.html) is configured as PostgreSQL, Pyranid automatically emits pgjdbc's escaped `??` form for those operators while preserving named-parameter binding.
 
 For SQL Server and SQLite, brackets always quote identifiers, including in predicates and implicit aliases such as `SELECT 1 [a:b]`. Other database types retain their existing subscript rules. Pyranid selects the lexical mode using the database type supplied to `Database.with(dataSource, databaseType)`, including for `ARRAY[:a, :b]` and `arr[:i]`.
@@ -323,7 +327,7 @@ List<Employee> employees = database.query("""
 
 The stream must be consumed within the scope of the transaction or connection that created it. Do not let the stream escape from the callback.
 
-PostgreSQL and MariaDB streams default to a JDBC fetch size of 256, both inside and outside Pyranid transactions. PostgreSQL temporarily disables autocommit for a standalone stream; a stream inside a transaction keeps that transaction's connection and completion ownership. MariaDB uses forward-only/read-only statements and a positive fetch size instead of MySQL's streaming sentinel. Positive query/database settings take precedence, and a positive customizer value is retained. An explicit per-query `fetchSize(0)` requests the driver's default behavior, which can buffer the entire result.
+PostgreSQL and MariaDB streams default to a JDBC fetch size of 256, both inside and outside Pyranid transactions. PostgreSQL temporarily disables autocommit for a standalone stream when the borrowed connection has autocommit enabled. In 4.10.0 that private transaction commits after the callback and stream cleanup succeed. A callback failure rolls it back even after the last row was read. A stream inside an existing transaction uses its owner’s connection and completion rules. MariaDB uses forward-only/read-only statements and a positive fetch size instead of MySQL's streaming sentinel. Positive query/database settings take precedence, and a positive customizer value is retained. An explicit per-query `fetchSize(0)` requests the driver's default behavior, which can buffer the entire result.
 
 MySQL streams use Connector/J's row-streaming sentinel unless a positive fetch size, `useCursorFetch=true`, and a recognized server-prepared statement enable cursor fetching. A positive hint alone cannot enable a MySQL cursor, so Pyranid keeps row streaming instead of silently buffering; opaque wrappers also keep row streaming when the required driver evidence is unavailable. Supported connection/statement wrappers are unwrapped without inspecting JDBC URLs. For cursor-eligible queries, enable `useCursorFetch=true` on the JDBC connection and use a positive [`Query::fetchSize(...)`](https://javadoc.pyranid.com/com/pyranid/Query.html#fetchSize(java.lang.Integer)) or database default to choose a chunk size. Explicit per-query `fetchSize(0)` remains a deliberate request for driver-default behavior. A database-wide zero still receives the dialect streaming default.
 
@@ -470,7 +474,20 @@ List<Long> updateCounts = database.query("INSERT INTO car VALUES (:id, :color)")
   .executeBatch(parameterGroups);
 ```
 
-Chunking is performed by Pyranid; each chunk is still executed by the JDBC driver as a normal batch. If unset, Pyranid preserves the default behavior of sending all parameter groups in one JDBC batch. [`Query::batchChunkSize(...)`](https://javadoc.pyranid.com/com/pyranid/Query.html#batchChunkSize(java.lang.Integer)) applies only to [`Query::executeBatch(...)`](https://javadoc.pyranid.com/com/pyranid/Query.html#executeBatch(java.util.List)); using it with a non-batch terminal operation throws [`IllegalStateException`](https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/lang/IllegalStateException.html). For all-or-nothing behavior when a later chunk fails, wrap chunked batches in [`Database::transaction(...)`](https://javadoc.pyranid.com/com/pyranid/Database.html#transaction(com.pyranid.TransactionalOperation)); outside an explicit transaction, earlier chunks may already be committed depending on autocommit and driver behavior.
+With [`Query::executeBatch(...)`](https://javadoc.pyranid.com/com/pyranid/Query.html#executeBatch(java.util.List)), the driver receives all parameter groups in one batch by default. Set [`batchChunkSize(...)`](https://javadoc.pyranid.com/com/pyranid/Query.html#batchChunkSize(java.lang.Integer)) to send smaller JDBC batches. Using this setting with a non-batch terminal operation throws [`IllegalStateException`](https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/lang/IllegalStateException.html). For all-or-nothing behavior when a later chunk fails, wrap chunked batches in [`Database::transaction(...)`](https://javadoc.pyranid.com/com/pyranid/Database.html#transaction(com.pyranid.TransactionalOperation)); outside an explicit transaction, earlier chunks may already be committed depending on autocommit and driver behavior.
+
+For large imports, 4.10.0 adds [`executeBatchIncrementally(Iterable, Consumer)`](<https://javadoc.pyranid.com/com/pyranid/Query.html#executeBatchIncrementally(java.lang.Iterable,java.util.function.Consumer)>). It reads and validates one chunk, executes it, then calls the consumer with that chunk’s immutable JDBC update counts before reading the next chunk. The default size is 500. Each chunk has its own statement, logging and resource cleanup. A later producer, validation or callback failure can leave earlier chunks committed outside a transaction.
+
+```java
+// parameterGroups can produce rows lazily from a file.
+database.transaction(() -> {
+  database.query("INSERT INTO car (id, color) VALUES (:id, :color)")
+    .batchChunkSize(250)
+    .executeBatchIncrementally(parameterGroups, counts -> progress.addAndGet(counts.size()));
+});
+```
+
+Here `progress` counts executed input groups. Commit happens when the enclosing transaction completes. For a retried transaction, open a fresh input for every attempt. Retries can repeat the chunk callbacks. Publish external progress that represents committed work only after confirming the final commit.
 
 For SQL ARRAY parameters, Pyranid releases resources from completed chunks when the JDBC driver supports clearing batch and parameter bindings. A driver that does not support parameter reset may retain arrays until the batch finishes or its statement closes. Other reset failures stop the batch, as do connection failures, rollback, or cancellation reported alongside an unsupported reset.
 
@@ -488,7 +505,7 @@ and uses them if available.
 
 ### Basics
 
-Outside a Pyranid transaction, each operation borrows a connection and leaves transaction control to the configured [`DataSource`](https://docs.oracle.com/en/java/javase/26/docs/api/java.sql/javax/sql/DataSource.html) and JDBC driver. Pyranid does not force `autocommit=true` or call [`Connection::commit()`](https://docs.oracle.com/en/java/javase/26/docs/api/java.sql/java/sql/Connection.html#commit()) for standalone operations. Production pools normally return connections with autocommit enabled; configure that explicitly if your [`DataSource`](https://docs.oracle.com/en/java/javase/26/docs/api/java.sql/javax/sql/DataSource.html) does not.
+Outside a Pyranid transaction, ordinary statements borrow a connection and use the pool or JDBC driver's autocommit setting. Configure the data source to return autocommit connections if standalone writes should commit immediately. PostgreSQL cursor streaming has its own transaction rules, described under [Streaming Results](#streaming-results).
 
 ```java
 // Any code that runs inside of the closure operates within the context of a transaction.
@@ -527,6 +544,8 @@ Optional<BigDecimal> newBalance = database.transaction(() -> {
 ```
 
 Arithmetic updates avoid overwriting balances read earlier, and the row-count checks make a missing account fail the transaction. Business rules such as positive amounts, sufficient funds, or relationships across rows need their own constraints or conditional SQL; some workflows require explicit locking or Serializable isolation with retries.
+
+Starting with 4.10.0, SQLite transactions use Xerial’s rollback listener when the connection exposes it. A constraint declared `ON CONFLICT ROLLBACK` can end the entire transaction. Pyranid rejects subsequent database work on that transaction and refuses commit. Let that failure escape the owner callback. An ordinary constraint failure that leaves the SQLite transaction active permits continued work. When a wrapper hides the native listener, a JDBC failure can leave the transaction state uncertain, so further work is restricted. Successful recovery to an existing savepoint establishes continuity.
 
 A normal closure return or returned value does not prove commit: an explicit rollback-only flag can cause a
 normal rollback, and PostgreSQL/DuckDB pre-commit validation can refuse an aborted or unverified transaction.
@@ -802,7 +821,7 @@ classification from an earlier handled statement failure; after acknowledged rol
 can therefore rerun that callback. Make the whole callback safe to replay, including independently committed
 nested work, and keep non-idempotent external side effects outside it.
 
-Unlike [`Database::transaction(ReturningTransactionalOperation<T>)`](https://javadoc.pyranid.com/com/pyranid/Database.html#transaction(com.pyranid.ReturningTransactionalOperation)), [`Database::transactionWithRetry(RetryPolicy, TransactionalOperation)`](https://javadoc.pyranid.com/com/pyranid/Database.html#transactionWithRetry(com.pyranid.RetryPolicy,com.pyranid.TransactionalOperation)) returns a [`TransactionRetryResult`](https://javadoc.pyranid.com/com/pyranid/TransactionRetryResult.html) so callers can inspect failures recovered before success. [`TransactionRetryResult::getValue()`](https://javadoc.pyranid.com/com/pyranid/TransactionRetryResult.html#getValue()) contains the successful transaction value, and [`TransactionRetryResult::getFailures()`](https://javadoc.pyranid.com/com/pyranid/TransactionRetryResult.html#getFailures()) contains failed attempts that Pyranid retried before the transaction eventually succeeded.
+Unlike [`Database::transaction(ReturningTransactionalOperation<T>)`](https://javadoc.pyranid.com/com/pyranid/Database.html#transaction(com.pyranid.ReturningTransactionalOperation)), [`Database::transactionWithRetry(RetryPolicy, TransactionalOperation)`](https://javadoc.pyranid.com/com/pyranid/Database.html#transactionWithRetry(com.pyranid.RetryPolicy,com.pyranid.TransactionalOperation)) returns a [`TransactionRetryResult`](https://javadoc.pyranid.com/com/pyranid/TransactionRetryResult.html) so callers can inspect failures recovered before success. [`TransactionRetryResult::getValue()`](https://javadoc.pyranid.com/com/pyranid/TransactionRetryResult.html#getValue()) contains the value returned by the final normally returning callback, and [`TransactionRetryResult::getFailures()`](https://javadoc.pyranid.com/com/pyranid/TransactionRetryResult.html#getFailures()) contains failed attempts that Pyranid retried before that final attempt.
 
 Independently successful nested transactions remain side effects of the retried closure, so callers must still make them safe to repeat. Wrapping a committed transaction's cleanup failure in a [`DatabaseException`](https://javadoc.pyranid.com/com/pyranid/DatabaseException.html) does not make it eligible for replay.
 
@@ -817,25 +836,28 @@ database.transactionWithRetry(retryPolicy, () -> {
 });
 ```
 
-Instead, return enough information to run the side effect after the retry helper succeeds:
+Write the receipt request to an outbox in the same transaction as the order update. Give the outbox a unique key for each logical receipt, such as `order_id` when each order has one payment.
 
 ```java
-TransactionRetryResult<ReceiptEmail> retryResult = database.transactionWithRetry(retryPolicy, () -> {
-  database.query("UPDATE orders SET status = 'PAID' WHERE order_id = :orderId")
+database.transactionWithRetry(retryPolicy, () -> {
+  long updated = database.query("""
+      UPDATE orders SET status = 'PAID'
+      WHERE order_id = :orderId AND status = 'AWAITING_PAYMENT'
+      """)
     .bind("orderId", orderId)
     .execute();
+  if (updated != 1)
+    throw new IllegalStateException("Expected one order awaiting payment");
 
-  return Optional.of(new ReceiptEmail(orderId));
+  database.query("INSERT INTO receipt_outbox (order_id) VALUES (:orderId)")
+    .bind("orderId", orderId)
+    .execute();
 });
-
-retryResult.getValue().ifPresent(emailClient::sendReceipt);
-
-for (DatabaseException failure : retryResult.getFailures()) {
-  logger.info("Recovered transaction failure", failure);
-}
 ```
 
-For durable side effects, prefer the outbox pattern: write an outbox row inside the retried transaction and let a separate worker deliver it after commit.
+A separate worker reads committed outbox rows and uses the receipt key to deduplicate delivery. If the attempt rolls back, the receipt request rolls back with it.
+
+In 4.10.0, [`getCompletion()`](<https://javadoc.pyranid.com/com/pyranid/TransactionRetryResult.html#getCompletion()>) exposes the final attempt’s completion. For an in-process side effect, check for `COMMITTED` before using `retryResult.getValue()`. A rollback-only callback can return a value. Use the outbox when delivery must survive a process failure after commit.
 
 [`RetryPolicy.Backoff::fixed(Duration)`](https://javadoc.pyranid.com/com/pyranid/RetryPolicy.Backoff.html#fixed(java.time.Duration)) and [`RetryPolicy.Backoff::exponential(Duration, Duration)`](https://javadoc.pyranid.com/com/pyranid/RetryPolicy.Backoff.html#exponential(java.time.Duration,java.time.Duration)) backoff strategies are built in:
 
@@ -1046,6 +1068,8 @@ Some JDBC drivers expose temporal columns as strings instead of JDBC temporal ob
 
 Pyranid preserves the fractional-second precision returned by your JDBC driver; it does not round or truncate [`Instant`](https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/time/Instant.html), [`OffsetDateTime`](https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/time/OffsetDateTime.html), or [`ZonedDateTime`](https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/time/ZonedDateTime.html) values to milliseconds. The maximum precision is still determined by the database column and driver (for example, PostgreSQL timestamps are stored at microsecond precision).
 
+In 4.10.0, temporal text uses strict calendar and clock validation for scalar results and mapped properties. For example, `2025-02-29` and `24:30:00` raise a mapping error. Exact conversion of floating-point values to integral targets uses the integer represented by the JDBC number, including values beyond `2^53`.
+
 ### SQL Interval Mapping
 
 [`SqlInterval`](https://javadoc.pyranid.com/com/pyranid/SqlInterval.html) maps native interval columns into independent signed total months, calendar days and a `Duration` time part. Scalar fetches return the existing outer Optional; nullable record components and bean properties use SqlInterval itself:
@@ -1231,6 +1255,27 @@ List<MySpecialType> mySpecialTypes =
   database.query("SELECT my_special_type FROM row")
     .fetchList(MySpecialType.class);
 ```
+
+### Mapping a row with a lambda
+
+In 4.10.0, pass a [`RowMapper<T>`](https://javadoc.pyranid.com/com/pyranid/RowMapper.html) to `fetchObject`, `fetchList`, `fetchStream`, `executeForObject` or `executeForList` for a projection specific to one query. [`row.as(Class)`](<https://javadoc.pyranid.com/com/pyranid/Row.html#as(java.lang.Class)>) uses the effective result-set mapper, including per-query configuration.
+
+```java
+public class DepartmentReports {
+  public record NameCount(String name, Long total) {}
+
+  public static List<Map.Entry<String, Long>> countsByDepartment(Database database) {
+    return database.query("""
+        SELECT department AS name, COUNT(*) AS total
+        FROM employee GROUP BY department
+        """)
+      .fetchList(row -> row.as(NameCount.class)
+        .map(item -> Map.entry(item.name(), item.total())));
+  }
+}
+```
+
+`row.resultSet()` gives access to the current JDBC row, and `row.statementContext()` provides statement metadata. Read all needed values within the callback on its calling thread. Leave cursor movement and closure to Pyranid. An empty mapper result contributes a null element to a list or stream. A single-object fetch still checks for a second physical row. An ordinary runtime exception thrown by the mapper is available as the cause of a statement-level `DatabaseException` in all five terminals.
 
 ### Per-Query Mapping and Binding
 
@@ -1614,6 +1659,8 @@ Optional<Document> mostSimilarDocument = database.query("""
 ```
 
 #### SQL ARRAY
+
+In 4.10.0, use [`Parameters.sqlArrayOf("text", String.class, tags)`](<https://javadoc.pyranid.com/com/pyranid/Parameters.html#sqlArrayOf(java.lang.String,java.lang.Class,java.util.List)>) when a custom binder needs a runtime `String[]`. The two-argument list factory infers the array type when every non-null element has the same runtime class. It returns an `Object[]` for empty, all-null or mixed-class lists. Use [`getElementList()`](<https://javadoc.pyranid.com/com/pyranid/SqlArrayParameter.html#getElementList()>) for type-safe inspection across all factories. Its optional distinguishes SQL NULL from an empty array, and its list may contain null elements.
 
 SQL ARRAY binding is supported out-of-the-box for databases whose JDBC drivers support [`Connection::createArrayOf(...)`](https://docs.oracle.com/en/java/javase/26/docs/api/java.sql/java/sql/Connection.html#createArrayOf(java.lang.String,java.lang.Object%5B%5D)). PostgreSQL and DuckDB support ordinary one-dimensional arrays; DuckDB `LIST` and fixed-size `ARRAY` columns both accept bound arrays. MySQL, MariaDB, SQLite, SQL Server, and Oracle are guarded as unsupported and fail with a clear [`DatabaseException`](https://javadoc.pyranid.com/com/pyranid/DatabaseException.html); use IN-list expansion, JSON, or a database-specific custom binder for those engines.
 
@@ -2120,9 +2167,10 @@ Pyranid exception messages use the same bounded parameter display. Under the def
 * [`getException()`](https://javadoc.pyranid.com/com/pyranid/StatementLog.html#getException()) (optional)
 
 `getTotalDuration()` remains the sum of acquisition, preparation, execution, and mapping. `getElapsedDuration()`
-also includes stream consumer time while resources remain open, transaction lock waits, and cleanup. It stops at
-EOF or explicit stream closure, before terminal statement metrics and logging; callback work after early closure
-is excluded. Manually built logs leave it absent unless supplied. The OpenTelemetry adapter keeps using the phase sum.
+also includes transaction lock waits, stream consumer time while the statement holds resources, and cleanup.
+In 4.10.0, when a standalone PostgreSQL stream starts a private transaction, elapsed time includes callback work after
+cursor exhaustion or early close and ends after transaction completion and connection release. Manually built logs
+leave it absent unless supplied. The OpenTelemetry adapter uses the phase sum.
 
 ### Statement Identifiers
 
@@ -2280,6 +2328,8 @@ Pyranid provides a database-neutral API for transient named notifications. Postg
 
 YugabyteDB exposes `LISTEN`/`NOTIFY` as an Early Access feature in v2025.2.3 and later. It is disabled by default and requires `ysql_yb_enable_listen_notify=true` on both Masters and TServers. Pyranid's capability query checks the dialect and runtime driver adapter; it cannot inspect this server flag. If the feature is disabled or unavailable in the current server version, notification setup or sending fails with [`UnsupportedOperationException`](https://docs.oracle.com/en/java/javase/26/docs/api/java.base/java/lang/UnsupportedOperationException.html). See the [YugabyteDB documentation](https://docs.yugabyte.com/stable/api/ysql/the-sql-language/statements/cmd_listen_notify/).
 
+In 4.10.0, listener setup also reports `UnsupportedOperationException` when the server rejects the initial `UNLISTEN *` because it lacks the feature.
+
 Each listener holds one backend session for the callback lifetime. Use a direct or session-pooled listener source; PgBouncer transaction and statement pooling are unsupported for listeners and can appear to register before delivery silently stops. See the [Notifications guide](https://www.pyranid.com/docs/notifications) for the API, topology, interruption, and reconciliation contracts. PostgreSQL's `idle_session_timeout` can terminate an otherwise healthy waiting listener with SQLState `57P05`. Include that state in the listener reconnect policy; where supported, configure the dedicated listener source with `options=-c idle_session_timeout=0`. Polling on another connection does not keep the listener session active.
 
 ### Metrics Collection
@@ -2296,7 +2346,7 @@ Database database = Database.with(dataSource, DatabaseType.POSTGRESQL)
 
 Commit/rollback callbacks' `physicalDuration` measures the completion attempt around JDBC `commit()` or `rollback()`, including immediate bookkeeping before metric dispatch. It excludes prior transaction work, so it does not measure transaction lifetime or time holding locks. The closure callback's `logicalDuration` covers the broader logical operation, including cleanup and post-transaction operations; connection-release `heldDuration` measures connection use. See [Metrics Collection](https://www.pyranid.com/docs/metrics-collection) for the timing boundaries.
 
-Statement metrics pair `willExecuteStatement` at executor entry with one success/failure callback, including acquisition and preparation failures. A stream's pair ends at cursor exhaustion or early close; stream lifecycle events are additional. Each retry attempt has its own pair. The first statement in a lazy transaction retains acquisition/begin time on failure, and unchecked acquisition/begin failures report metrics too. See [Metrics Collection](https://www.pyranid.com/docs/metrics-collection) for callback, cleanup and elapsed-time boundaries.
+Statement metrics pair `willExecuteStatement` at executor entry with one success/failure callback, including acquisition and preparation failures. A stream usually reports at cursor exhaustion or early close. In 4.10.0, if a standalone PostgreSQL stream starts a private transaction, its statement metrics and log wait for transaction completion and connection release. Stream lifecycle events are additional, and they report consumer failures. Each retry attempt has its own statement pair. The first statement in a lazy transaction includes acquisition and begin time, even on failure. See [Metrics Collection](https://www.pyranid.com/docs/metrics-collection) for callback, cleanup and elapsed-time boundaries.
 
 Use `com.pyranid:pyranid-otel` for OpenTelemetry export:
 
@@ -2304,11 +2354,13 @@ Use `com.pyranid:pyranid-otel` for OpenTelemetry export:
 <dependency>
   <groupId>com.pyranid</groupId>
   <artifactId>pyranid-otel</artifactId>
-  <version>1.4.0</version>
+  <version>1.4.1</version>
 </dependency>
 ```
 
 OTel support is optional; the core Pyranid jar remains dependency-free. The `pyranid-otel` adapter exports notification-session lifecycle, delivery, and connection-loss metrics.
+
+OpenTelemetry adapter 1.4.1 recovers SQLSTATE from wrapped and chained JDBC errors. With collection names enabled, it recognizes PostgreSQL's `ONLY` modifier and omits the collection name for joined updates.
 
 ## About
 

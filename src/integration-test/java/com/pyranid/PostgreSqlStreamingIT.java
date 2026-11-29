@@ -92,6 +92,30 @@ class PostgreSqlStreamingIT {
 	}
 
 	@Test
+	void standaloneReturningWritesCommitOnlyAfterCallbackAndStreamCloseHandlersFinish() {
+		PGSimpleDataSource source = new PGSimpleDataSource();
+		source.setUrl(POSTGRES.getJdbcUrl()); source.setUser(POSTGRES.getUsername()); source.setPassword(POSTGRES.getPassword());
+		Database database = Database.with(source, DatabaseType.POSTGRESQL).build();
+		database.query("CREATE TABLE stream_callback_outcomes (mode TEXT)").execute();
+		for (String mode : List.of("first", "count", "explicitClose", "closeHandler", "success")) {
+			RuntimeException failure = new IllegalStateException(mode);
+			Runnable operation = () -> database.query("INSERT INTO stream_callback_outcomes VALUES (:mode), (:mode) RETURNING mode")
+					.bind("mode", mode).fetchStream(String.class, rows -> {
+						if (mode.equals("closeHandler")) rows.onClose(() -> { throw failure; });
+						if (mode.equals("first")) rows.findFirst();
+						else rows.toList();
+						if (mode.equals("explicitClose")) rows.close();
+						if (!mode.equals("closeHandler") && !mode.equals("success")) throw failure;
+						return null;
+					});
+			if (mode.equals("success")) operation.run();
+			else assertSame(failure, assertThrows(RuntimeException.class, operation::run));
+			assertEquals(mode.equals("success") ? 2L : 0L, database.query(
+					"SELECT COUNT(*) FROM stream_callback_outcomes WHERE mode = :mode").bind("mode", mode).fetchObject(Long.class).orElseThrow());
+		}
+	}
+
+	@Test
 	void explicitDatabaseQueryAndCustomizerSizesRetainPrecedenceIncludingDeliberateBuffering() throws Exception {
 		for (boolean transaction : new boolean[]{false, true}) {
 			for (String setting : List.of("database-positive", "database-zero", "query-positive", "query-zero",

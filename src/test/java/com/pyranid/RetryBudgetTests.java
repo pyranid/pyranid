@@ -52,11 +52,11 @@ public class RetryBudgetTests {
 	public void firstAttemptAlwaysRunsAndSuccessMayFinishAfterBudget() {
 		AtomicLong clock = new AtomicLong(100);
 		AtomicInteger attempts = new AtomicInteger();
-		TransactionRetryResult<String> result = executor(clock, delay -> fail()).execute(policy(Duration.ZERO).withMaxElapsedTime(Duration.ofNanos(1)), () -> {
+		var result = executor(clock, delay -> fail()).execute(policy(Duration.ZERO).withMaxElapsedTime(Duration.ofNanos(1)), () -> {
 			attempts.incrementAndGet(); clock.addAndGet(20); return Optional.of("completed");
 		});
 		assertEquals(1, attempts.get());
-		assertEquals(Optional.of("completed"), result.getValue());
+		assertEquals(Optional.of("completed"), result.value());
 	}
 
 	@Test
@@ -77,12 +77,12 @@ public class RetryBudgetTests {
 		List<Duration> sleeps = new ArrayList<>();
 		AtomicInteger attempts = new AtomicInteger();
 		DatabaseException failure = new DatabaseException("first");
-		TransactionRetryResult<String> result = executor(clock, delay -> { sleeps.add(delay); clock.addAndGet(delay.toNanos()); })
+		var result = executor(clock, delay -> { sleeps.add(delay); clock.addAndGet(delay.toNanos()); })
 				.execute(policy(Duration.ofNanos(3)).withMaxElapsedTime(Duration.ofNanos(10)), () -> {
 					clock.addAndGet(2); if (attempts.incrementAndGet() == 1) throw failure; return Optional.of("ok");
 				});
-		assertEquals(2, result.getAttemptCount());
-		assertEquals(List.of(failure), result.getFailures());
+		assertEquals(2, 1 + result.priorFailures().size());
+		assertEquals(List.of(failure), result.priorFailures());
 		assertEquals(List.of(Duration.ofNanos(3)), sleeps);
 		assertEquals(7L, clock.get());
 	}
@@ -170,9 +170,9 @@ public class RetryBudgetTests {
 			if (bounded) policy = policy.withMaxElapsedTime(Duration.ofSeconds(Long.MAX_VALUE, 999_999_999));
 			AtomicInteger attempts = new AtomicInteger();
 			RetryExecutor executor = new RetryExecutor(() -> { if (!bounded) fail(); return Long.MAX_VALUE; }, delay -> fail());
-			assertEquals(2, executor.execute(policy, () -> {
+			assertEquals(1, executor.execute(policy, () -> {
 				if (attempts.incrementAndGet() == 1) throw new DatabaseException("first"); return Optional.empty();
-			}).getAttemptCount());
+			}).priorFailures().size());
 		}
 	}
 

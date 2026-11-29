@@ -20,7 +20,6 @@ import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -31,284 +30,51 @@ import static java.util.Objects.requireNonNull;
 
 /** Compiles dialect-sensitive named SQL; cached values contain no JDBC or row state. */
 final class SqlCompiler {
-	private final Map<String, ParsedSqlVariants> cache;
+	private final DatabaseType databaseType;
+	private final @Nullable Map<String, ParsedSql> cache;
 
-	SqlCompiler(int capacity) {
+	SqlCompiler(DatabaseType databaseType, int capacity) {
+		this.databaseType = requireNonNull(databaseType);
 		if (capacity < 0)
 			throw new IllegalArgumentException("parsedSqlCacheCapacity must be >= 0");
 		this.cache = capacity == 0 ? null : new ConcurrentLruMap<>(capacity);
 	}
 
-	@NonNull
-	ParsedSqlVariants compile(@NonNull String sql) {
+	ParsedSql compile(String sql) {
 		requireNonNull(sql);
-
-		if (this.cache == null)
-			return parseNamedParameterSqlVariants(sql);
-
-		return this.cache.computeIfAbsent(sql, SqlCompiler::parseNamedParameterSqlVariants);
-	}
-
-	@NonNull
-	private static ParsedSqlVariants parseNamedParameterSqlVariants(@NonNull String sql) {
-		requireNonNull(sql);
-
-		ParsedSql standardParsedSql = null;
-		ParsedSql mysqlParsedSql = null;
-		ParsedSql duckDbParsedSql = null;
-		ParsedSql bracketIdentifierParsedSql = null;
-		ParsedSql nonNestingParsedSql = null;
-		ParsedSql nonNestingBracketIdentifierParsedSql = null;
-		IllegalArgumentException standardParseFailure = null;
-		IllegalArgumentException mysqlParseFailure = null;
-		IllegalArgumentException duckDbParseFailure = null;
-		IllegalArgumentException bracketIdentifierParseFailure = null;
-		IllegalArgumentException nonNestingParseFailure = null;
-		IllegalArgumentException nonNestingBracketIdentifierParseFailure = null;
-
-		try {
-			standardParsedSql = parseNamedParameterSql(sql, SqlLexicalMode.STANDARD);
-		} catch (IllegalArgumentException e) {
-			standardParseFailure = e;
-		}
-
-		if (requiresMySqlLexicalVariant(sql)) {
-			try {
-				mysqlParsedSql = parseNamedParameterSql(sql, SqlLexicalMode.MYSQL);
-			} catch (IllegalArgumentException e) {
-				mysqlParseFailure = e;
-			}
-		} else {
-			mysqlParsedSql = standardParsedSql;
-			mysqlParseFailure = standardParseFailure;
-		}
-
-		if (requiresDuckDbLexicalVariant(sql)) {
-			try {
-				duckDbParsedSql = parseNamedParameterSql(sql, SqlLexicalMode.DUCK_DB);
-			} catch (IllegalArgumentException e) {
-				duckDbParseFailure = e;
-			}
-		} else {
-			duckDbParsedSql = standardParsedSql;
-			duckDbParseFailure = standardParseFailure;
-		}
-
-		if (requiresDuckDbLexicalVariant(sql)) {
-			try {
-				bracketIdentifierParsedSql = parseNamedParameterSql(sql, SqlLexicalMode.BRACKET_IDENTIFIERS);
-			} catch (IllegalArgumentException e) {
-				bracketIdentifierParseFailure = e;
-			}
-		} else {
-			bracketIdentifierParsedSql = standardParsedSql;
-			bracketIdentifierParseFailure = standardParseFailure;
-		}
-
-		if (requiresNonNestingLexicalVariant(sql)) {
-			try {
-				nonNestingParsedSql = parseNamedParameterSql(sql, SqlLexicalMode.NON_NESTING);
-			} catch (IllegalArgumentException e) {
-				nonNestingParseFailure = e;
-			}
-			try {
-				nonNestingBracketIdentifierParsedSql = parseNamedParameterSql(sql, SqlLexicalMode.NON_NESTING_BRACKET_IDENTIFIERS);
-			} catch (IllegalArgumentException e) {
-				nonNestingBracketIdentifierParseFailure = e;
-			}
-		} else {
-			nonNestingParsedSql = standardParsedSql;
-			nonNestingParseFailure = standardParseFailure;
-			nonNestingBracketIdentifierParsedSql = bracketIdentifierParsedSql;
-			nonNestingBracketIdentifierParseFailure = bracketIdentifierParseFailure;
-		}
-
-		if (standardParsedSql == null && mysqlParsedSql == null && duckDbParsedSql == null && bracketIdentifierParsedSql == null
-				&& nonNestingParsedSql == null && nonNestingBracketIdentifierParsedSql == null)
-			throw requireNonNull(standardParseFailure != null ? standardParseFailure
-					: mysqlParseFailure != null ? mysqlParseFailure : duckDbParseFailure);
-
-		ParsedSql fallbackParsedSql = standardParsedSql != null ? standardParsedSql
-				: mysqlParsedSql != null ? mysqlParsedSql
-				: duckDbParsedSql != null ? duckDbParsedSql
-				: bracketIdentifierParsedSql != null ? bracketIdentifierParsedSql
-				: nonNestingParsedSql != null ? nonNestingParsedSql : requireNonNull(nonNestingBracketIdentifierParsedSql);
-
-		ParsedSql effectiveStandardParsedSql = standardParsedSql == null
-				? fallbackParsedSql
-				: standardParsedSql;
-		ParsedSql effectiveMysqlParsedSql = mysqlParsedSql == null
-				? fallbackParsedSql
-				: mysqlParsedSql;
-		ParsedSql effectiveDuckDbParsedSql = duckDbParsedSql == null
-				? fallbackParsedSql
-				: duckDbParsedSql;
-		ParsedSql effectiveBracketIdentifierParsedSql = bracketIdentifierParsedSql == null
-				? fallbackParsedSql
-				: bracketIdentifierParsedSql;
-		ParsedSql effectiveNonNestingParsedSql = nonNestingParsedSql == null ? fallbackParsedSql : nonNestingParsedSql;
-		ParsedSql effectiveNonNestingBracketIdentifierParsedSql = nonNestingBracketIdentifierParsedSql == null
-				? fallbackParsedSql : nonNestingBracketIdentifierParsedSql;
-		Set<String> combinedParameterNames = new HashSet<>(effectiveStandardParsedSql.distinctParameterNames);
-		combinedParameterNames.addAll(effectiveMysqlParsedSql.distinctParameterNames);
-		combinedParameterNames.addAll(effectiveDuckDbParsedSql.distinctParameterNames);
-		combinedParameterNames.addAll(effectiveBracketIdentifierParsedSql.distinctParameterNames);
-		combinedParameterNames.addAll(effectiveNonNestingParsedSql.distinctParameterNames);
-		combinedParameterNames.addAll(effectiveNonNestingBracketIdentifierParsedSql.distinctParameterNames);
-		Set<String> distinctParameterNames = Set.copyOf(combinedParameterNames);
-
-		return new ParsedSqlVariants(effectiveStandardParsedSql,
-				effectiveMysqlParsedSql,
-				effectiveDuckDbParsedSql,
-				effectiveBracketIdentifierParsedSql,
-				effectiveNonNestingParsedSql,
-				effectiveNonNestingBracketIdentifierParsedSql,
-				standardParseFailure == null ? null : requireNonNull(standardParseFailure.getMessage()),
-				mysqlParseFailure == null ? null : requireNonNull(mysqlParseFailure.getMessage()),
-				duckDbParseFailure == null ? null : requireNonNull(duckDbParseFailure.getMessage()),
-				bracketIdentifierParseFailure == null ? null : requireNonNull(bracketIdentifierParseFailure.getMessage()),
-				nonNestingParseFailure == null ? null : requireNonNull(nonNestingParseFailure.getMessage()),
-				nonNestingBracketIdentifierParseFailure == null ? null : requireNonNull(nonNestingBracketIdentifierParseFailure.getMessage()),
-				distinctParameterNames);
-	}
-
-	private static boolean requiresMySqlLexicalVariant(@NonNull String sql) {
-		requireNonNull(sql);
-		return sql.indexOf('#') >= 0 || sql.indexOf("\\'") >= 0 || sql.indexOf("\\\"") >= 0
-				|| requiresNonNestingLexicalVariant(sql);
-	}
-
-	private static boolean requiresDuckDbLexicalVariant(@NonNull String sql) {
-		requireNonNull(sql);
-		return sql.indexOf('[') >= 0;
-	}
-
-	/** A conservative hint: extra variants are needed only if a comment might contain another opener. */
-	private static boolean requiresNonNestingLexicalVariant(String sql) {
-		int opening = sql.indexOf("/*");
-		while (opening >= 0) {
-			int closing = sql.indexOf("*/", opening + 2);
-			int nested = sql.indexOf("/*", opening + 2);
-			if (nested >= 0 && (closing < 0 || nested < closing)) return true;
-			if (closing < 0) return false;
-			opening = sql.indexOf("/*", closing + 2);
-		}
-		return false;
-	}
-
-	static final class ParsedSqlVariants {
-		@NonNull
-		final ParsedSql standardParsedSql;
-		@NonNull
-		final ParsedSql mysqlParsedSql;
-		@NonNull
-		final ParsedSql duckDbParsedSql;
-		@NonNull
-		final ParsedSql bracketIdentifierParsedSql;
-		@NonNull
-		final ParsedSql nonNestingParsedSql;
-		@NonNull
-		final ParsedSql nonNestingBracketIdentifierParsedSql;
-		@Nullable
-		final String standardParseFailureMessage;
-		@Nullable
-		final String mysqlParseFailureMessage;
-		@Nullable
-		final String duckDbParseFailureMessage;
-		@Nullable
-		final String bracketIdentifierParseFailureMessage;
-		@Nullable
-		final String nonNestingParseFailureMessage;
-		@Nullable
-		final String nonNestingBracketIdentifierParseFailureMessage;
-		@NonNull
-		final Set<String> distinctParameterNames;
-
-		private ParsedSqlVariants(@NonNull ParsedSql standardParsedSql,
-														@NonNull ParsedSql mysqlParsedSql,
-														@NonNull ParsedSql duckDbParsedSql,
-														@NonNull ParsedSql bracketIdentifierParsedSql,
-														@NonNull ParsedSql nonNestingParsedSql,
-														@NonNull ParsedSql nonNestingBracketIdentifierParsedSql,
-														@Nullable String standardParseFailureMessage,
-														@Nullable String mysqlParseFailureMessage,
-														@Nullable String duckDbParseFailureMessage,
-														@Nullable String bracketIdentifierParseFailureMessage,
-														@Nullable String nonNestingParseFailureMessage,
-														@Nullable String nonNestingBracketIdentifierParseFailureMessage,
-														@NonNull Set<String> distinctParameterNames) {
-			this.standardParsedSql = requireNonNull(standardParsedSql);
-			this.mysqlParsedSql = requireNonNull(mysqlParsedSql);
-			this.duckDbParsedSql = requireNonNull(duckDbParsedSql);
-			this.bracketIdentifierParsedSql = requireNonNull(bracketIdentifierParsedSql);
-			this.nonNestingParsedSql = requireNonNull(nonNestingParsedSql);
-			this.nonNestingBracketIdentifierParsedSql = requireNonNull(nonNestingBracketIdentifierParsedSql);
-			this.standardParseFailureMessage = standardParseFailureMessage;
-			this.mysqlParseFailureMessage = mysqlParseFailureMessage;
-			this.duckDbParseFailureMessage = duckDbParseFailureMessage;
-			this.bracketIdentifierParseFailureMessage = bracketIdentifierParseFailureMessage;
-			this.nonNestingParseFailureMessage = nonNestingParseFailureMessage;
-			this.nonNestingBracketIdentifierParseFailureMessage = nonNestingBracketIdentifierParseFailureMessage;
-			this.distinctParameterNames = Set.copyOf(requireNonNull(distinctParameterNames));
-		}
+		return this.cache == null ? parseNamedParameterSql(sql, this.databaseType)
+				: this.cache.computeIfAbsent(sql, key -> parseNamedParameterSql(key, this.databaseType));
 	}
 
 	static final class ParsedSql {
-		@NonNull
 		final List<String> sqlFragments;
-		@NonNull
-		final List<@NonNull List<@NonNull Integer>> questionMarkOperatorFragmentIndexes;
-		final boolean hasQuestionMarkOperators;
-		@NonNull
 		final List<String> parameterNames;
-		@NonNull
 		final Set<String> distinctParameterNames;
 
-		private ParsedSql(@NonNull List<String> sqlFragments,
-											@NonNull List<@NonNull List<@NonNull Integer>> questionMarkOperatorFragmentIndexes,
-											@NonNull List<String> parameterNames,
-											@NonNull Set<String> distinctParameterNames) {
-			requireNonNull(sqlFragments);
-			requireNonNull(questionMarkOperatorFragmentIndexes);
-			requireNonNull(parameterNames);
-			requireNonNull(distinctParameterNames);
-
-			this.sqlFragments = sqlFragments;
-			this.questionMarkOperatorFragmentIndexes = questionMarkOperatorFragmentIndexes.stream()
-					.map(List::copyOf)
-					.toList();
-			this.hasQuestionMarkOperators = questionMarkOperatorFragmentIndexes.stream().anyMatch(indexes -> !indexes.isEmpty());
-			this.parameterNames = parameterNames;
-			this.distinctParameterNames = distinctParameterNames;
+		private ParsedSql(List<String> fragments, List<String> names) {
+			this.sqlFragments = List.copyOf(fragments);
+			this.parameterNames = List.copyOf(names);
+			this.distinctParameterNames = Set.copyOf(names);
 		}
 	}
 
-	enum SqlLexicalMode {
-		STANDARD,
-		MYSQL,
-		DUCK_DB,
-		BRACKET_IDENTIFIERS,
-		NON_NESTING,
-		NON_NESTING_BRACKET_IDENTIFIERS
-	}
-
-	@NonNull
-	static ParsedSql parseNamedParameterSql(@NonNull String sql) {
-		return parseNamedParameterSql(sql, SqlLexicalMode.STANDARD);
-	}
-
-	@NonNull
-	static ParsedSql parseNamedParameterSql(@NonNull String sql,
-																					@NonNull SqlLexicalMode lexicalMode) {
+	static ParsedSql parseNamedParameterSql(String sql, DatabaseType databaseType) {
 		requireNonNull(sql);
-		requireNonNull(lexicalMode);
+		requireNonNull(databaseType);
+		boolean mysql = databaseType == DatabaseType.MYSQL || databaseType == DatabaseType.MARIA_DB;
+		boolean postgres = databaseType == DatabaseType.POSTGRESQL;
+		boolean duckDb = databaseType == DatabaseType.DUCK_DB;
+		boolean sqlite = databaseType == DatabaseType.SQLITE;
+		boolean nestedComments = postgres || duckDb || databaseType == DatabaseType.SQL_SERVER;
+		boolean bracketIdentifiers = sqlite || databaseType == DatabaseType.SQL_SERVER;
+		boolean dollarQuotes = postgres || duckDb || databaseType == DatabaseType.GENERIC;
+		// PostgreSQL/DuckDB SQL PREPARE can use native parameters in the prepared command.
+		// Such a command is safe to pass through when Pyranid itself binds no slots.
+		int nativeMarkerIndex = -1;
 
 		List<String> sqlFragments = new ArrayList<>();
 		StringBuilder sqlFragment = new StringBuilder(sql.length());
-		List<List<Integer>> questionMarkOperatorFragmentIndexes = new ArrayList<>();
-		List<Integer> currentQuestionMarkOperatorIndexes = new ArrayList<>();
 		List<String> parameterNames = new ArrayList<>();
-		Set<String> distinctParameterNames = new HashSet<>();
 
 		boolean inSingleQuote = false;
 		boolean inSingleQuoteEscapesBackslash = false;
@@ -375,8 +141,7 @@ final class SqlCompiler {
 
 			if (blockCommentDepth > 0) {
 				if (c == '/' && i + 1 < sql.length() && sql.charAt(i + 1) == '*'
-						&& lexicalMode != SqlLexicalMode.MYSQL && lexicalMode != SqlLexicalMode.NON_NESTING
-						&& lexicalMode != SqlLexicalMode.NON_NESTING_BRACKET_IDENTIFIERS) {
+						&& nestedComments) {
 					sqlFragment.append("/*");
 					i += 2;
 					++blockCommentDepth;
@@ -424,7 +189,7 @@ final class SqlCompiler {
 			if (inDoubleQuote) {
 				sqlFragment.append(c);
 
-				if (lexicalMode == SqlLexicalMode.MYSQL && c == '\\' && i + 1 < sql.length()) {
+				if (mysql && c == '\\' && i + 1 < sql.length()) {
 					sqlFragment.append(sql.charAt(i + 1));
 					i += 2;
 					continue;
@@ -480,14 +245,15 @@ final class SqlCompiler {
 			}
 
 			// Not inside string/comment
-			if (lexicalMode == SqlLexicalMode.MYSQL && c == '#') {
+			if (mysql && c == '#') {
 				sqlFragment.append(c);
 				++i;
 				inLineComment = true;
 				continue;
 			}
 
-			if (c == '-' && i + 1 < sql.length() && sql.charAt(i + 1) == '-') {
+			if (c == '-' && i + 1 < sql.length() && sql.charAt(i + 1) == '-'
+					&& (!mysql || i + 2 == sql.length() || sql.charAt(i + 2) <= ' ' || sql.charAt(i + 2) == 0x7f)) {
 				sqlFragment.append("--");
 				i += 2;
 				inLineComment = true;
@@ -536,7 +302,7 @@ final class SqlCompiler {
 
 			if (c == '\'') {
 				inSingleQuote = true;
-				inSingleQuoteEscapesBackslash = lexicalMode == SqlLexicalMode.MYSQL;
+				inSingleQuoteEscapesBackslash = mysql;
 				singleQuoteStartIndex = i;
 				sqlFragment.append(c);
 				++i;
@@ -561,8 +327,8 @@ final class SqlCompiler {
 
 			// SQL Server and SQLite always treat brackets as quoted identifiers, including after
 			// expressions (implicit aliases) and WHERE. Other modes retain their subscript behavior.
-			if (lexicalMode != SqlLexicalMode.DUCK_DB && c == '['
-					&& (lexicalMode == SqlLexicalMode.BRACKET_IDENTIFIERS || lexicalMode == SqlLexicalMode.NON_NESTING_BRACKET_IDENTIFIERS
+			if (!duckDb && c == '['
+					&& (bracketIdentifiers
 					|| !isBracketSubscriptStart(sql, i))) {
 				inBracketQuote = true;
 				bracketQuoteStartIndex = i;
@@ -571,7 +337,7 @@ final class SqlCompiler {
 				continue;
 			}
 
-			if (c == '$' && !isIdentifierContinuation(sql, i)) {
+			if (dollarQuotes && c == '$' && !isIdentifierContinuation(sql, i)) {
 				String delimiter = parseDollarQuoteDelimiter(sql, i);
 
 				if (delimiter != null) {
@@ -583,12 +349,23 @@ final class SqlCompiler {
 				}
 			}
 
+			if ((c == '$' || c == '@' || c == ':' || c == '#') && i + 1 < sql.length()) {
+				char next = sql.charAt(i + 1);
+				boolean digit = next >= '0' && next <= '9';
+				boolean dollarMarker = c == '$' && !isIdentifierContinuation(sql, i);
+				if (sqlite && isSqliteNativeMarker(c, next, dollarMarker))
+					throw nativeParameterException(sql, i);
+				if (databaseType == DatabaseType.ORACLE && c == ':' && digit)
+					throw nativeParameterException(sql, i);
+				if (dollarMarker && ((postgres && digit) || (duckDb && (digit || Character.isJavaIdentifierStart(next)))))
+					nativeMarkerIndex = i;
+			}
+
 			if (c == '?') {
 				boolean alreadyEscapedOperator = i + 1 < sql.length() && sql.charAt(i + 1) == '?';
-				if (isAllowedQuestionMarkOperator(sql, alreadyEscapedOperator ? i + 1 : i, previousMeaningfulIndex)) {
-					currentQuestionMarkOperatorIndexes.add(sqlFragment.length());
-					sqlFragment.append(c);
-					// pgjdbc SQL may already escape an operator as ??; normalize before dialect rendering.
+				if (postgres && isAllowedQuestionMarkOperator(sql, alreadyEscapedOperator ? i + 1 : i, previousMeaningfulIndex)) {
+					// pgjdbc requires each SQL operator question mark to be escaped exactly once.
+					sqlFragment.append("??");
 					i += alreadyEscapedOperator ? 2 : 1;
 					continue;
 				}
@@ -612,10 +389,7 @@ final class SqlCompiler {
 
 				String parameterName = sql.substring(nameStartIndex, nameEndIndex);
 				parameterNames.add(parameterName);
-				distinctParameterNames.add(parameterName);
 				sqlFragments.add(sqlFragment.toString());
-				questionMarkOperatorFragmentIndexes.add(List.copyOf(currentQuestionMarkOperatorIndexes));
-				currentQuestionMarkOperatorIndexes.clear();
 				sqlFragment.setLength(0);
 				i = nameEndIndex;
 				previousMeaningfulIndex = nameEndIndex - 1;
@@ -634,13 +408,25 @@ final class SqlCompiler {
 				oracleQuoteClosingDelimiter, oracleQuoteStartIndex);
 
 		sqlFragments.add(sqlFragment.toString());
-		questionMarkOperatorFragmentIndexes.add(List.copyOf(currentQuestionMarkOperatorIndexes));
 
-		return new ParsedSql(List.copyOf(sqlFragments), List.copyOf(questionMarkOperatorFragmentIndexes),
-				List.copyOf(parameterNames), Set.copyOf(distinctParameterNames));
+		if (nativeMarkerIndex >= 0 && !parameterNames.isEmpty())
+			throw nativeParameterException(sql, nativeMarkerIndex);
+		return new ParsedSql(sqlFragments, parameterNames);
 	}
 
-	static IllegalArgumentException positionalParameterException(@NonNull String sql) {
+	/** SQLite's native variable names can start with a digit or any non-ASCII character. */
+	private static boolean isSqliteNativeMarker(char prefix, char next, boolean dollarMarker) {
+		boolean nameCharacter = next >= 0x80 || next == '_' || next == '$'
+				|| next >= 'a' && next <= 'z' || next >= 'A' && next <= 'Z' || next >= '0' && next <= '9';
+		return nameCharacter && (dollarMarker || prefix == '@' || prefix == '#'
+				|| prefix == ':' && !Character.isJavaIdentifierStart(next));
+	}
+
+	private static IllegalArgumentException nativeParameterException(String sql, int index) {
+		return new IllegalArgumentException(format("Native parameter at offset %d cannot be bound by Pyranid. Use :name and Query#bind. SQL: %s", index, sql));
+	}
+
+	private static IllegalArgumentException positionalParameterException(@NonNull String sql) {
 		requireNonNull(sql);
 		return new IllegalArgumentException(format("Positional parameters ('?') are not supported. Use named parameters (e.g. ':id') and %s#bind. SQL: %s",
 				Query.class.getSimpleName(), sql));
@@ -712,7 +498,8 @@ final class SqlCompiler {
 		if (startIndex <= 0)
 			return false;
 
-		return Character.isJavaIdentifierPart(sql.charAt(startIndex - 1));
+		char previous = sql.charAt(startIndex - 1);
+		return previous >= 0x80 || Character.isJavaIdentifierPart(previous);
 	}
 
 	private static boolean isBracketSubscriptStart(@NonNull String sql,

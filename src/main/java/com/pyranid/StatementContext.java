@@ -76,8 +76,12 @@ public final class StatementContext<T> {
 	 * {@link #equals(Object)}/{@link #hashCode()}/{@link #toString()} - overrides are functional
 	 * identity, not value identity.
 	 */
-	record SpiOverrides(@Nullable ResultSetMapper resultSetMapper,
-											@Nullable PreparedStatementBinder preparedStatementBinder) {}
+	record SpiOverrides(@Nullable ResultSetMapper resultSetMapper, @Nullable PreparedStatementBinder preparedStatementBinder,
+			@Nullable RowProjection<?> projection) {
+		SpiOverrides(@Nullable ResultSetMapper mapper, @Nullable PreparedStatementBinder binder) {
+			this(mapper, binder, null);
+		}
+	}
 
 	StatementContext(@NonNull Builder builder) {
 		requireNonNull(builder);
@@ -115,6 +119,35 @@ public final class StatementContext<T> {
 		this.batchParameterGroups = builder.batchParameterGroups;
 		this.spiOverrides = builder.spiOverrides;
 		this.cleanupOperations = new ConcurrentLinkedQueue<>();
+	}
+
+	private StatementContext(StatementContext<?> source, Class<T> resultSetRowType) {
+		this.statement = source.statement;
+		this.parameters = source.parameters;
+		this.parameterNames = source.parameterNames;
+		this.resultSetRowType = resultSetRowType;
+		this.databaseType = source.databaseType;
+		this.databaseDialect = source.databaseDialect;
+		this.timeZone = source.timeZone;
+		this.ambiguousTimestampBindingStrategy = source.ambiguousTimestampBindingStrategy;
+		this.parameterRedactor = source.parameterRedactor;
+		this.batchParameterGroups = source.batchParameterGroups;
+		this.spiOverrides = new SpiOverrides(source.getResultSetMapperOverride(), source.getPreparedStatementBinderOverride());
+		this.cleanupOperations = source.cleanupOperations;
+	}
+
+	<S> StatementContext<S> withRowType(Class<S> type) {
+		return new StatementContext<>(this, type);
+	}
+
+	@SuppressWarnings("unchecked") // Each callback terminal installs the projection of its inferred result type.
+	@Nullable RowProjection<T> rowProjection() {
+		return this.spiOverrides == null ? null : (RowProjection<T>) this.spiOverrides.projection();
+	}
+
+	String rowMappingFailureMessage() {
+		return this.resultSetRowType == null ? "Unable to project JDBC ResultSet row"
+				: "Unable to map JDBC ResultSet row to " + this.resultSetRowType;
 	}
 
 	@Nullable

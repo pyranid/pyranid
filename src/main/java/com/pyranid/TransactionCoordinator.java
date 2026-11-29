@@ -120,9 +120,14 @@ final class TransactionCoordinator {
 	@NonNull
 	<T> Optional<T> run(@NonNull TransactionOptions transactionOptions,
 			@NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+		return runAttempt(transactionOptions, transactionalOperation).attemptedValue();
+	}
+
+	<T> Execution<T> runAttempt(TransactionOptions transactionOptions,
+			ReturningTransactionalOperation<T> transactionalOperation) {
 		Execution<T> execution = executeBoundary(transactionOptions, transactionalOperation, false);
 		rethrowFailure(execution.completion().getFailure().orElse(null));
-		return execution.attemptedValue();
+		return execution;
 	}
 
 	@NonNull
@@ -144,7 +149,7 @@ final class TransactionCoordinator {
 		}
 	}
 
-	private record Execution<T>(Optional<T> attemptedValue, TransactionCompletion completion) {}
+	record Execution<T>(Optional<T> attemptedValue, TransactionCompletion completion) {}
 
 	private static void rethrowFailure(Throwable failure) {
 		if (failure instanceof Error error) throw error;
@@ -403,6 +408,12 @@ final class TransactionCoordinator {
 																		 boolean discardConnection) {
 		requireNonNull(transaction);
 		boolean abortRequired = discardConnection;
+		try {
+			transaction.detachSqliteRollbackMonitor();
+		} catch (Throwable failure) {
+			cleanupFailure = appendSuppressed(cleanupFailure, failure);
+			abortRequired = true;
+		}
 
 		// A begin, commit, or rollback failure makes the connection unsafe to restore and reuse, even when the logical outcome
 		// is known. When the outcome is unknown, restoring auto-commit to true is especially dangerous because it can commit

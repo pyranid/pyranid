@@ -112,36 +112,10 @@ final class SqliteDialect extends UuidStringDialect {
 			Connection connection = statement.getConnection();
 			if (connection == null) return null;
 
-			Class<?> nativeType = null;
-			for (Class<?> type = connection.getClass(); type != null; type = type.getSuperclass()) {
-				if (type.getName().equals("org.sqlite.SQLiteConnection")) {
-					nativeType = type;
-					break;
-				}
-			}
-			Object nativeConnection = nativeType == null ? null : connection;
-			if (nativeType == null) {
-				for (ClassLoader loader : sqliteClassLoaders(connection)) {
-					Class<?> candidate;
-					try {
-						candidate = Class.forName("org.sqlite.SQLiteConnection", false, loader);
-					} catch (ClassNotFoundException unavailable) {
-						if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteFormatFailure(unavailable);
-						continue;
-					}
-					try {
-						if (!connection.isWrapperFor(candidate)) continue;
-						Object unwrapped = connection.unwrap(candidate);
-						if (!candidate.isInstance(unwrapped)) continue;
-						nativeType = candidate;
-						nativeConnection = unwrapped;
-						break;
-					} catch (SQLException | UnsupportedOperationException | AbstractMethodError unavailable) {
-						if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteFormatFailure(unavailable);
-					}
-				}
-			}
-			if (nativeType == null) return null;
+			NativeConnection nativeHandle = nativeConnection(connection);
+			if (nativeHandle == null) return null;
+			Class<?> nativeType = nativeHandle.type();
+			Object nativeConnection = nativeHandle.connection();
 			java.lang.reflect.Method configReader = nativeType.getMethod("getConnectionConfig");
 			Object config = configReader.invoke(nativeConnection);
 			if (config == null) return null;
@@ -152,12 +126,48 @@ final class SqliteDialect extends UuidStringDialect {
 			Throwable target = reflected.getTargetException();
 			if ((target instanceof UnsupportedOperationException || target instanceof AbstractMethodError)
 					&& !JdbcFallbacks.isTerminal(target)) return null;
-			throw sqliteFormatFailure(target);
+			throw sqliteConnectionFailure(target);
 		} catch (NoSuchMethodException | IllegalAccessException | SecurityException
 				| SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError unavailable) {
-			if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteFormatFailure(unavailable);
+			if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteConnectionFailure(unavailable);
 			return null;
 		}
+	}
+
+	record NativeConnection(Class<?> type, Object connection) {}
+
+	@Nullable
+	static NativeConnection nativeConnection(Connection connection) throws SQLException {
+		Class<?> nativeType = null;
+		for (Class<?> type = connection.getClass(); type != null; type = type.getSuperclass()) {
+			if (type.getName().equals("org.sqlite.SQLiteConnection")) {
+				nativeType = type;
+				break;
+			}
+		}
+		Object nativeConnection = nativeType == null ? null : connection;
+		if (nativeType == null) {
+			for (ClassLoader loader : sqliteClassLoaders(connection)) {
+				Class<?> candidate;
+				try {
+					candidate = Class.forName("org.sqlite.SQLiteConnection", false, loader);
+				} catch (ClassNotFoundException unavailable) {
+					if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteConnectionFailure(unavailable);
+					continue;
+				}
+				try {
+					if (!connection.isWrapperFor(candidate)) continue;
+					Object unwrapped = connection.unwrap(candidate);
+					if (!candidate.isInstance(unwrapped)) continue;
+					nativeType = candidate;
+					nativeConnection = unwrapped;
+					break;
+				} catch (SQLException | UnsupportedOperationException | AbstractMethodError unavailable) {
+					if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteConnectionFailure(unavailable);
+				}
+			}
+		}
+		return nativeType == null ? null : new NativeConnection(nativeType, nativeConnection);
 	}
 
 	private static List<ClassLoader> sqliteClassLoaders(Connection connection) throws SQLException {
@@ -168,16 +178,16 @@ final class SqliteDialect extends UuidStringDialect {
 			ClassLoader context = Thread.currentThread().getContextClassLoader();
 			if (context != null && !loaders.contains(context)) loaders.add(context);
 		} catch (SecurityException unavailable) {
-			if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteFormatFailure(unavailable);
+			if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteConnectionFailure(unavailable);
 		}
 		return loaders;
 	}
 
-	private static SQLException sqliteFormatFailure(Throwable failure) throws SQLException {
+	private static SQLException sqliteConnectionFailure(Throwable failure) throws SQLException {
 		if (failure instanceof SQLException sqlFailure) throw sqlFailure;
 		if (failure instanceof RuntimeException runtimeFailure) throw runtimeFailure;
 		if (failure instanceof Error error) throw error;
-		return new SQLException("Unable to inspect SQLite timestamp format", failure);
+		return new SQLException("Unable to inspect SQLite connection", failure);
 	}
 
 	@NonNull

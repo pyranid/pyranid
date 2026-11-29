@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -35,7 +36,12 @@ import java.util.stream.Stream;
  * or a database migration tool for scripts.
  * <p>
  * Obtain instances via {@link Database#query(String)}.
- * Positional parameters via {@code ?} are not supported; use named parameters (e.g. {@code :id}) and {@link #bind(String, Object)}.
+ * Use {@code :name} and {@link #bind(String, Object)} for application bindings. Query creation validates SQL
+ * for the database's configured dialect. A plain JDBC {@code ?}, a SQLite native host marker such as {@code @id}
+ * or {@code $id}, and an Oracle numeric bind such as {@code :1} each raise {@link IllegalArgumentException}.
+ * Mixing PostgreSQL {@code $1} or DuckDB {@code $1}/{@code $name} markers with Pyranid named bindings also
+ * raises {@link IllegalArgumentException}. Native-only PostgreSQL and DuckDB server commands such as
+ * {@code PREPARE} retain their dollar parameter references.
  * Parameter-looking text inside SQL string literals, quoted identifiers, comments, PostgreSQL dollar-quoted strings,
  * and SQL Server-style bracket-quoted identifiers is ignored. For DuckDB, brackets are parsed as list/subscript syntax,
  * so list literals can contain named parameters. PostgreSQL JSONB/hstore {@code ?}, {@code ?|}, and {@code ?&}
@@ -162,9 +168,9 @@ public interface Query {
 	/**
 	 * Configures the maximum number of parameter groups to send in each JDBC batch execution.
 	 * <p>
-	 * This setting applies only to {@link #executeBatch(List)}. {@code null} leaves batch execution unchunked,
-	 * preserving the default behavior of sending all parameter groups in one JDBC batch. A positive value causes
-	 * Pyranid to execute multiple JDBC batches as needed and flatten the returned update counts in input order. If this
+	 * For {@link #executeBatch(List)}, {@code null} sends all parameter groups in one JDBC batch.
+	 * {@link #executeBatchIncrementally(Iterable, Consumer)} defaults to 500 groups per chunk.
+	 * A positive value selects the chunk size for either method. If this
 	 * setting is specified and a non-batch terminal operation is invoked, Pyranid throws {@link IllegalStateException}.
 	 * <p>
 	 * Chunking is performed by Pyranid. JDBC drivers still execute each chunk as a normal JDBC batch.
@@ -172,7 +178,7 @@ public interface Query {
 	 * autocommit and driver behavior. Wrap chunked batches in {@link Database#transaction(TransactionalOperation)} when
 	 * all-or-nothing behavior is required.
 	 *
-	 * @param batchChunkSize maximum parameter groups per JDBC batch execution, or {@code null} to execute one batch
+	 * @param batchChunkSize maximum parameter groups per JDBC batch execution, or {@code null} for the method default
 	 * @return this builder, for chaining
 	 * @throws IllegalArgumentException if {@code batchChunkSize} is less than or equal to {@code 0}
 	 * @since 4.2.0
@@ -310,6 +316,8 @@ public interface Query {
 	 * {@code useCursorFetch=true} enable cursor fetching. Opaque wrappers retain row streaming when cursor mode
 	 * cannot be established. Explicit per-query {@code fetchSize(0)} requests the driver default, which may buffer. A database-wide zero
 	 * still receives the dialect streaming default.
+	 * A standalone PostgreSQL stream holds its connection through the callback and its stream close handlers.
+	 * A failure rolls back the owned transaction even when the result was fully consumed or explicitly closed.
 	 * Fully consume or close a MySQL/MariaDB stream before another statement uses the same connection; early close
 	 * may drain remaining rows. Streams bound driver buffering, but collecting the entire result still retains all values.
 	 *
@@ -322,6 +330,74 @@ public interface Query {
 	@Nullable
 	<T, R> R fetchStream(@NonNull Class<T> resultType,
 											 @NonNull Function<Stream<@Nullable T>, R> streamFunction);
+
+	/**
+	 * Projects a query with at most one physical row. More than one row raises a {@link DatabaseException}.
+	 *
+	 * @param mapper callback that projects the current row
+	 * @param <T> projected value type
+	 * @return the projected value, or empty for a missing or null row
+	 * @since 4.10.0
+	 */
+	@NonNull
+	default <T> Optional<@NonNull T> fetchObject(@NonNull RowMapper<T> mapper) {
+		throw new UnsupportedOperationException("This Query does not support row mapper projections");
+	}
+
+	/**
+	 * Projects each query row in order. An empty projection result contributes a null list element.
+	 *
+	 * @param mapper callback that projects the current row
+	 * @param <T> projected value type
+	 * @return the projected values
+	 * @since 4.10.0
+	 */
+	@NonNull
+	default <T> List<@Nullable T> fetchList(@NonNull RowMapper<T> mapper) {
+		throw new UnsupportedOperationException("This Query does not support row mapper projections");
+	}
+
+	/**
+	 * Projects rows lazily within the same scoped stream contract as {@link #fetchStream(Class, Function)}.
+	 *
+	 * @param mapper callback that projects the current row
+	 * @param <T> projected value type
+	 * @param streamFunction function that consumes the scoped stream
+	 * @param <R> consumer result type
+	 * @return the stream consumer result
+	 * @since 4.10.0
+	 */
+	@Nullable
+	default <T, R> R fetchStream(@NonNull RowMapper<T> mapper,
+			@NonNull Function<@NonNull Stream<@Nullable T>, ? extends @Nullable R> streamFunction) {
+		throw new UnsupportedOperationException("This Query does not support row mapper projections");
+	}
+
+	/**
+	 * Projects at most one row returned by a DML statement such as an INSERT with RETURNING.
+	 *
+	 * @param mapper callback that projects the current row
+	 * @param <T> projected value type
+	 * @return the projected value, or empty for a missing or null row
+	 * @since 4.10.0
+	 */
+	@NonNull
+	default <T> Optional<@NonNull T> executeForObject(@NonNull RowMapper<T> mapper) {
+		throw new UnsupportedOperationException("This Query does not support row mapper projections");
+	}
+
+	/**
+	 * Projects each row returned by a DML statement in order, including null projections.
+	 *
+	 * @param mapper callback that projects the current row
+	 * @param <T> projected value type
+	 * @return the projected values
+	 * @since 4.10.0
+	 */
+	@NonNull
+	default <T> List<@Nullable T> executeForList(@NonNull RowMapper<T> mapper) {
+		throw new UnsupportedOperationException("This Query does not support row mapper projections");
+	}
 
 
 	/**
@@ -486,6 +562,31 @@ public interface Query {
 	 */
 	@NonNull
 	List<Long> executeBatch(@NonNull List<@NonNull Map<@NonNull String, @Nullable Object>> parameterGroups);
+
+	/**
+	 * Reads parameter groups once, executing one chunk at a time and passing its immutable JDBC update counts
+	 * to the consumer in input order. The default chunk size is 500. Use {@link #batchChunkSize(Integer)} to
+	 * override it. Empty input produces no statement and no callback.
+	 * <p>
+	 * Each chunk is a separate batch execution with its own statement customization, diagnostics and resource
+	 * scope. The groups within each chunk must expand to the same SQL. Group bindings override the bindings on
+	 * this query. A producer may reuse its parameter map; keep the bound values valid until the chunk executes.
+	 * The consumer runs synchronously before the next chunk is read. Counts can include JDBC batch sentinels.
+	 * <p>
+	 * An input, validation, execution or consumer failure stops processing. Earlier chunks may already be
+	 * committed when running outside a transaction. Enclose the call in
+	 * {@link Database#transaction(TransactionalOperation)} and let failures escape that boundary when every
+	 * chunk must commit together. In that case callbacks observe execution before the enclosing commit.
+	 * A retried transaction needs fresh or replayable input on every attempt. Its chunk callbacks can repeat.
+	 *
+	 * @param parameterGroups source of named parameter groups
+	 * @param onChunk consumer of the update counts for each successfully executed chunk
+	 * @since 4.10.0
+	 */
+	default void executeBatchIncrementally(@NonNull Iterable<? extends @NonNull Map<@NonNull String, ? extends @Nullable Object>> parameterGroups,
+			@NonNull Consumer<? super @NonNull List<@NonNull Long>> onChunk) {
+		throw new UnsupportedOperationException("executeBatchIncrementally is not supported by this Query implementation");
+	}
 
 	/**
 	 * Executes a DML statement that returns a single row (for example, with PostgreSQL/SQLite {@code RETURNING},

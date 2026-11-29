@@ -24,11 +24,11 @@ class SqlCompilerDialectTests {
 	@Test
 	void blockCommentsEndAtTheFirstCloserOnlyInNonNestingModes() {
 		String sql = "SELECT /* outer /* inner :ignored ? */ :value";
-		for (SqlCompiler.SqlLexicalMode mode : List.of(SqlCompiler.SqlLexicalMode.MYSQL,
-				SqlCompiler.SqlLexicalMode.NON_NESTING, SqlCompiler.SqlLexicalMode.NON_NESTING_BRACKET_IDENTIFIERS))
+		for (DatabaseType mode : List.of(DatabaseType.MYSQL,
+				DatabaseType.GENERIC, DatabaseType.SQLITE))
 			assertEquals(List.of("value"), SqlCompiler.parseNamedParameterSql(sql, mode).parameterNames, mode.name());
-		for (SqlCompiler.SqlLexicalMode mode : List.of(SqlCompiler.SqlLexicalMode.STANDARD,
-				SqlCompiler.SqlLexicalMode.DUCK_DB, SqlCompiler.SqlLexicalMode.BRACKET_IDENTIFIERS)) {
+		for (DatabaseType mode : List.of(DatabaseType.POSTGRESQL,
+				DatabaseType.DUCK_DB, DatabaseType.SQL_SERVER)) {
 			IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> SqlCompiler.parseNamedParameterSql(sql, mode));
 			assertTrue(failure.getMessage().contains("Unterminated block comment"));
 		}
@@ -59,20 +59,21 @@ class SqlCompilerDialectTests {
 	}
 
 	@Test
-	void variantsKeepDistinctNamedBindingsAndDoNotHidePlaceholdersAfterAFlatComment() {
+	void compilerAcceptsOnlyTheConfiguredDialectsNamedBindings() {
 		String sql = "UPDATE work SET value=:value /* outer /* inner */ , other=:flat -- */\n WHERE id=:id";
 		for (int capacity : new int[]{0, 16}) {
-			SqlCompiler compiler = new SqlCompiler(capacity);
+			SqlCompiler postgres = new SqlCompiler(DatabaseType.POSTGRESQL, capacity);
+			SqlCompiler mysql = new SqlCompiler(DatabaseType.MYSQL, capacity);
+			SqlCompiler generic = new SqlCompiler(DatabaseType.GENERIC, capacity);
 			for (int pass = 0; pass < 2; pass++) {
-				SqlCompiler.ParsedSqlVariants parsed = compiler.compile(sql);
-				assertEquals(List.of("value", "id"), parsed.standardParsedSql.parameterNames);
-				assertEquals(List.of("value", "flat", "id"), parsed.nonNestingParsedSql.parameterNames);
-				assertEquals(List.of("value", "flat", "id"), parsed.mysqlParsedSql.parameterNames);
+				assertEquals(List.of("value", "id"), postgres.compile(sql).parameterNames);
+				assertEquals(List.of("value", "flat", "id"), mysql.compile(sql).parameterNames);
+				assertEquals(List.of("value", "flat", "id"), generic.compile(sql).parameterNames);
 			}
 			Capture capture = new Capture();
 			Database database = Database.with(capture.source(), DatabaseType.POSTGRESQL).parsedSqlCacheCapacity(capacity).build();
 			assertThrows(IllegalArgumentException.class,
-					() -> database.query(sql).bind("value", "v").bind("flat", "not-selected").bind("id", 1).execute());
+					() -> database.query(sql).bind("flat", "not-selected"));
 			assertEquals(0, capture.connections.get());
 		}
 		for (DatabaseType type : List.of(DatabaseType.GENERIC, DatabaseType.MYSQL, DatabaseType.MARIA_DB, DatabaseType.ORACLE, DatabaseType.SQLITE)) {
@@ -128,21 +129,21 @@ class SqlCompilerDialectTests {
 	@Test
 	void mysqlDoubleQuoteHandlingKeepsDoubledQuotesAndEvenBackslashes() {
 		for (String sql : List.of("SELECT \"x\"\"y :ignored ?\", :id", "SELECT \"path" + "\\\\" + "\", :id"))
-			assertEquals(List.of("id"), SqlCompiler.parseNamedParameterSql(sql, SqlCompiler.SqlLexicalMode.MYSQL).parameterNames);
+			assertEquals(List.of("id"), SqlCompiler.parseNamedParameterSql(sql, DatabaseType.MYSQL).parameterNames);
 	}
 
 	@Test
 	void oracleNationalAlternativeQuotesProtectAllDelimitersAndMixedCasePrefixes() {
 		for (String literal : List.of("nq'[it's :ignored ? /*]'", "NQ'{it's :ignored ?}'", "nQ'(it's :ignored ?)'",
 				"Nq'<it's :ignored ?>'", "nq'!it's :ignored ?!'")) {
-			for (SqlCompiler.SqlLexicalMode mode : SqlCompiler.SqlLexicalMode.values())
+			for (DatabaseType mode : DatabaseType.values())
 				assertEquals(List.of("id"), SqlCompiler.parseNamedParameterSql("SELECT " + literal + ", :id", mode).parameterNames);
 			Capture capture = new Capture();
 			Database database = Database.with(capture.source(), DatabaseType.ORACLE).build();
 			assertEquals(1L, database.query("UPDATE work SET value=" + literal + " WHERE id=:id").bind("id", 19).execute());
 			assertEquals(List.of(19), capture.values);
 		}
-		for (SqlCompiler.SqlLexicalMode mode : SqlCompiler.SqlLexicalMode.values())
+		for (DatabaseType mode : DatabaseType.values())
 			assertEquals(List.of("id"), SqlCompiler.parseNamedParameterSql("SELECT xnq'[first' || :id || 'last]'", mode).parameterNames);
 	}
 
@@ -192,6 +193,54 @@ class SqlCompilerDialectTests {
 				assertThrows(IllegalArgumentException.class, () -> other.query("SELECT data ?? :key").bind("key", "a").execute());
 			assertEquals(0, rejected.connections.get(), type.name());
 		}
+	}
+
+	@Test
+	void nativeHostMarkersCannotShiftOrAliasPyranidBindings() {
+		for (int capacity : new int[]{0, 16}) {
+			for (DatabaseType type : List.of(DatabaseType.SQLITE, DatabaseType.POSTGRESQL, DatabaseType.DUCK_DB, DatabaseType.ORACLE)) {
+				Capture capture = new Capture();
+				Database db = Database.with(capture.source(), type).parsedSqlCacheCapacity(capacity).build();
+				List<String> markers = switch (type) {
+					case SQLITE -> List.of("@legacy", "$legacy", ":1", "$12", "#old", ":🚀", "$tag$$tag$");
+					case DUCK_DB -> List.of("$1", "$legacy");
+					case POSTGRESQL -> List.of("$1", "$12");
+					case ORACLE -> List.of(":1");
+					default -> throw new AssertionError(type);
+				};
+				for (String marker : markers) {
+					assertThrows(IllegalArgumentException.class, () -> db.query("SELECT " + marker + ", :value"));
+					assertThrows(IllegalArgumentException.class, () -> db.query("SELECT :value, " + marker));
+				}
+				assertEquals(0, capture.connections.get());
+			}
+		}
+	}
+
+	@Test
+	void nativeLookingSqlIsPreservedInIdentifiersLiteralsCommentsAndOtherDialects() {
+		for (DatabaseType type : List.of(DatabaseType.SQLITE, DatabaseType.POSTGRESQL, DatabaseType.DUCK_DB)) {
+			String sql = "SELECT simple$1, 'literal $1 @legacy :1', \"$1\", /* $1 */ :value";
+			assertEquals(List.of("value"), SqlCompiler.parseNamedParameterSql(sql, type).parameterNames);
+		}
+		for (DatabaseType type : List.of(DatabaseType.MYSQL, DatabaseType.MARIA_DB, DatabaseType.SQL_SERVER)) {
+			assertEquals(List.of("value"), SqlCompiler.parseNamedParameterSql("SELECT @legacy, @@version, :value", type).parameterNames);
+		}
+		assertEquals(List.of("x"), SqlCompiler.parseNamedParameterSql("SELECT $body$ $1 :ignore $body$, :x", DatabaseType.POSTGRESQL).parameterNames);
+		assertEquals(List.of("id"), SqlCompiler.parseNamedParameterSql(
+				"SELECT value FROM v$session@reporting WHERE id=:id", DatabaseType.ORACLE).parameterNames);
+		assertTrue(SqlCompiler.parseNamedParameterSql("PREPARE p(int) AS SELECT $1", DatabaseType.POSTGRESQL).parameterNames.isEmpty());
+	}
+
+	@Test
+	void mysqlRequiresWhitespaceOrControlAfterDoubleDashToBeginAComment() {
+		for (DatabaseType type : List.of(DatabaseType.MYSQL, DatabaseType.MARIA_DB)) {
+			String sql = "SELECT 10--:delta -- :ignored\n + :amount --\t:hidden";
+			assertEquals(List.of("delta", "amount"), SqlCompiler.parseNamedParameterSql(sql, type).parameterNames);
+			assertEquals(List.of("delta"), SqlCompiler.parseNamedParameterSql("SELECT :delta--", type).parameterNames);
+			assertEquals(List.of("value"), SqlCompiler.parseNamedParameterSql("SELECT 1 --\u000b:hidden\n:value", type).parameterNames);
+		}
+		assertEquals(List.of("value"), SqlCompiler.parseNamedParameterSql("SELECT 10--:delta\n, :value", DatabaseType.POSTGRESQL).parameterNames);
 	}
 
 	private static final class Capture {

@@ -558,7 +558,7 @@ public class NotificationSessionTests {
 		}
 
 		@Override
-		public void unlistenAll() {
+		public void unlistenAll(@NonNull Consumer<? super SQLException> statementFailureObserver) {
 			// Not used by NotificationSession.
 		}
 

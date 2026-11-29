@@ -49,6 +49,12 @@ final class SqlCompilerIntegrationSupport {
 		}
 	}
 
+	static void verifyMySqlDoubleDash(DataSource source, DatabaseType type) {
+		Database database = Database.with(source, type).build();
+		assertEquals(13, database.query("SELECT 10--:delta -- :ignored\n").bind("delta", 3)
+				.fetchObject(Integer.class).orElseThrow());
+	}
+
 	static void verifyOracleNationalQuotes(DataSource source) {
 		for (int capacity : new int[]{0, 16}) {
 			Database database = Database.with(source, DatabaseType.ORACLE).parsedSqlCacheCapacity(capacity).build();

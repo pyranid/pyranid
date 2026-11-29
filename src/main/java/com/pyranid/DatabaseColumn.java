@@ -16,7 +16,7 @@
 
 package com.pyranid;
 
-import org.jspecify.annotations.Nullable;
+import org.jspecify.annotations.NonNull;
 
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
@@ -60,6 +60,6 @@ import java.lang.annotation.Target;
 @Target({ElementType.FIELD, ElementType.RECORD_COMPONENT})
 @Retention(RetentionPolicy.RUNTIME)
 public @interface DatabaseColumn {
-	@Nullable
-	String[] value();
+	@NonNull
+	String @NonNull [] value();
 }

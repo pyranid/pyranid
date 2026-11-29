@@ -17,6 +17,7 @@
 package com.pyranid;
 
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.NotThreadSafe;
 import java.lang.reflect.InvocationTargetException;
@@ -54,13 +55,21 @@ final class PyranidRawConnection implements Connection {
 	private final Connection connection;
 	private final Thread ownerThread = Thread.currentThread();
 	private volatile boolean released;
+	@Nullable
+	private Transaction sqliteTransaction;
 
 	PyranidRawConnection(@NonNull Connection connection) {
+		this(connection, null);
+	}
+
+	PyranidRawConnection(@NonNull Connection connection, @Nullable Transaction sqliteTransaction) {
 		this.connection = requireNonNull(connection);
+		this.sqliteTransaction = sqliteTransaction;
 	}
 
 	void release() {
 		this.released = true;
+		this.sqliteTransaction = null;
 	}
 
 	/** Internal metadata recovery must not expose transaction controls through the public raw handle. */
@@ -666,9 +675,17 @@ final class PyranidRawConnection implements Connection {
 		requireNonNull(method);
 		requireNonNull(target);
 
+		Transaction sqlite = this.sqliteTransaction;
+		boolean sqliteExecution = sqlite != null && switch (method.getName()) {
+			case "execute", "executeQuery", "executeUpdate", "executeLargeUpdate", "executeBatch", "executeLargeBatch",
+					"getMoreResults", "updateRow", "insertRow", "deleteRow" -> true;
+			default -> false;
+		};
+		if (sqliteExecution) sqlite.checkSqliteTransaction();
 		try {
 			return method.invoke(target, args);
 		} catch (InvocationTargetException e) {
+			if (sqliteExecution) sqlite.recordUnverifiedSqliteFailure(e.getCause());
 			throw e.getCause();
 		}
 	}

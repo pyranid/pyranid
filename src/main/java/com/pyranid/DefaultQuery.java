@@ -24,10 +24,12 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -35,7 +37,6 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 import com.pyranid.SqlCompiler.ParsedSql;
-import com.pyranid.SqlCompiler.ParsedSqlVariants;
 import static com.pyranid.Database.*;
 
 /**
@@ -45,13 +46,15 @@ import static com.pyranid.Database.*;
  */
 @NotThreadSafe
 final class DefaultQuery implements Query {
+	private static final int DEFAULT_INCREMENTAL_BATCH_CHUNK_SIZE = 500;
+
 	@NonNull
 	private final Database database;
 	private final StatementExecutor executor;
 	@NonNull
 	private final String originalSql;
 	@NonNull
-	private final ParsedSqlVariants parsedSqlVariants;
+	private final ParsedSql parsedSql;
 	@NonNull
 	private final Map<String, Object> bindings;
 	@Nullable
@@ -79,9 +82,9 @@ final class DefaultQuery implements Query {
 		this.database = database;
 		this.executor = requireNonNull(executor);
 		this.originalSql = sql;
-		this.parsedSqlVariants = compiler.compile(sql);
+		this.parsedSql = compiler.compile(sql);
 
-		this.bindings = new LinkedHashMap<>(Math.max(8, this.parsedSqlVariants.distinctParameterNames.size()));
+		this.bindings = new LinkedHashMap<>(Math.max(8, this.parsedSql.distinctParameterNames.size()));
 		this.preparedStatementCustomizer = null;
 		this.queryTimeout = null;
 		this.fetchSize = null;
@@ -95,7 +98,7 @@ final class DefaultQuery implements Query {
 										@Nullable Object value) {
 		requireNonNull(name);
 
-		if (!this.parsedSqlVariants.distinctParameterNames.contains(name))
+		if (!this.parsedSql.distinctParameterNames.contains(name))
 			throw new IllegalArgumentException(format("Unknown named parameter '%s' for SQL: %s", name, this.originalSql));
 
 		this.bindings.put(name, value);
@@ -275,7 +278,7 @@ final class DefaultQuery implements Query {
 			requireNonNull(parameterGroup);
 
 			for (String parameterName : parameterGroup.keySet())
-				if (!this.parsedSqlVariants.distinctParameterNames.contains(parameterName))
+				if (!this.parsedSql.distinctParameterNames.contains(parameterName))
 					throw new IllegalArgumentException(format("Unknown named parameter '%s' for SQL: %s", parameterName, this.originalSql));
 
 			Map<String, Object> mergedBindings;
@@ -319,6 +322,23 @@ final class DefaultQuery implements Query {
 		return this.executor.executeBatch(statement, parametersAsList, effectivePreparedStatementCustomizer(), this.batchChunkSize, spiOverrides());
 	}
 
+	@Override
+	public void executeBatchIncrementally(@NonNull Iterable<? extends @NonNull Map<@NonNull String, ? extends @Nullable Object>> parameterGroups,
+			@NonNull Consumer<? super @NonNull List<@NonNull Long>> onChunk) {
+		requireNonNull(parameterGroups);
+		requireNonNull(onChunk);
+		int chunkSize = this.batchChunkSize == null ? DEFAULT_INCREMENTAL_BATCH_CHUNK_SIZE : this.batchChunkSize;
+		Iterator<? extends Map<String, ?>> iterator = parameterGroups.iterator();
+		while (iterator.hasNext()) {
+			List<Map<String, Object>> chunk = new ArrayList<>();
+			do {
+				chunk.add(new LinkedHashMap<>(requireNonNull(iterator.next(), "Null batch parameter group")));
+			} while (chunk.size() < chunkSize && iterator.hasNext());
+
+			onChunk.accept(List.copyOf(executeBatch(chunk)));
+		}
+	}
+
 	@NonNull
 	@Override
 	public <T> Optional<T> executeForObject(@NonNull Class<T> resultType) {
@@ -337,9 +357,70 @@ final class DefaultQuery implements Query {
 		return this.executor.executeForList(preparedQuery.statement, resultType, effectivePreparedStatementCustomizer(), spiOverrides(), preparedQuery.parameters);
 	}
 
+	@Override
+	@NonNull
+	public <T> Optional<@NonNull T> fetchObject(@NonNull RowMapper<T> mapper) {
+		validateBatchChunkSizeNotSet();
+		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
+			PreparedQuery query = prepare(this.bindings);
+			var overrides = new StatementContext.SpiOverrides(this.resultSetMapper, this.preparedStatementBinder, projection);
+			return this.executor.queryForObject(query.statement, null, effectivePreparedStatementCustomizer(),
+					overrides, query.parameters);
+		}
+	}
+
+	@Override
+	@NonNull
+	public <T> List<@Nullable T> fetchList(@NonNull RowMapper<T> mapper) {
+		validateBatchChunkSizeNotSet();
+		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
+			PreparedQuery query = prepare(this.bindings);
+			var overrides = new StatementContext.SpiOverrides(this.resultSetMapper, this.preparedStatementBinder, projection);
+			return this.executor.queryForList(query.statement, null, effectivePreparedStatementCustomizer(),
+					overrides, query.parameters);
+		}
+	}
+
+	@Override
+	@Nullable
+	public <T, R> R fetchStream(@NonNull RowMapper<T> mapper,
+			@NonNull Function<@NonNull Stream<@Nullable T>, ? extends @Nullable R> streamFunction) {
+		validateBatchChunkSizeNotSet();
+		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
+			PreparedQuery query = prepare(this.bindings);
+			var overrides = new StatementContext.SpiOverrides(this.resultSetMapper, this.preparedStatementBinder, projection);
+			return this.executor.queryForStream(query.statement, null, effectivePreparedStatementCustomizer(),
+					this.fetchSize != null, requireNonNull(streamFunction), overrides, query.parameters);
+		}
+	}
+
+	@Override
+	@NonNull
+	public <T> Optional<@NonNull T> executeForObject(@NonNull RowMapper<T> mapper) {
+		validateBatchChunkSizeNotSet();
+		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
+			PreparedQuery query = prepare(this.bindings);
+			var overrides = new StatementContext.SpiOverrides(this.resultSetMapper, this.preparedStatementBinder, projection);
+			return this.executor.executeForObject(query.statement, null, effectivePreparedStatementCustomizer(),
+					overrides, query.parameters);
+		}
+	}
+
+	@Override
+	@NonNull
+	public <T> List<@Nullable T> executeForList(@NonNull RowMapper<T> mapper) {
+		validateBatchChunkSizeNotSet();
+		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
+			PreparedQuery query = prepare(this.bindings);
+			var overrides = new StatementContext.SpiOverrides(this.resultSetMapper, this.preparedStatementBinder, projection);
+			return this.executor.executeForList(query.statement, null, effectivePreparedStatementCustomizer(),
+					overrides, query.parameters);
+		}
+	}
+
 	private void validateBatchChunkSizeNotSet() {
 		if (this.batchChunkSize != null)
-			throw new IllegalStateException("batchChunkSize applies only to executeBatch(...)");
+			throw new IllegalStateException("batchChunkSize applies only to executeBatch(...) and executeBatchIncrementally(...)");
 	}
 
 	@Nullable
@@ -376,10 +457,8 @@ final class DefaultQuery implements Query {
 		requireNonNull(bindings);
 		requireNonNull(statementId);
 
-		ParsedSql parsedSql = parsedSqlForDatabaseType();
-		List<String> parameterNames = parsedSql.parameterNames;
-		List<String> sqlFragments = sqlFragmentsForDatabaseType(parsedSql);
-		validateBindingsForParsedSql(bindings, parsedSql);
+		List<String> parameterNames = this.parsedSql.parameterNames;
+		List<String> sqlFragments = this.parsedSql.sqlFragments;
 
 		if (parameterNames.isEmpty())
 			return new PreparedQuery(Statement.named(statementId, sqlFragments.get(0), List.of()), new Object[0]);
@@ -462,9 +541,8 @@ final class DefaultQuery implements Query {
 
 	@NonNull
 	private String buildPlaceholderSql() {
-		ParsedSql parsedSql = parsedSqlForDatabaseType();
-		List<String> parameterNames = parsedSql.parameterNames;
-		List<String> sqlFragments = sqlFragmentsForDatabaseType(parsedSql);
+		List<String> parameterNames = this.parsedSql.parameterNames;
+		List<String> sqlFragments = this.parsedSql.sqlFragments;
 
 		if (parameterNames.isEmpty())
 			return sqlFragments.get(0);
@@ -476,81 +554,6 @@ final class DefaultQuery implements Query {
 
 		sql.append(sqlFragments.get(sqlFragments.size() - 1));
 		return sql.toString();
-	}
-
-	@NonNull
-	private List<String> sqlFragmentsForDatabaseType(@NonNull ParsedSql parsedSql) {
-		requireNonNull(parsedSql);
-
-		if (!parsedSql.hasQuestionMarkOperators)
-			return parsedSql.sqlFragments;
-
-		// The lexer conservatively recognizes PostgreSQL operators. In other dialects those same
-		// characters are JDBC placeholders and would shift the named bindings if allowed through.
-		if (this.database.getDatabaseType() != DatabaseType.POSTGRESQL)
-			throw SqlCompiler.positionalParameterException(this.originalSql);
-
-		return this.database.getDatabaseDialect().sqlFragmentsForOperators(
-				parsedSql.hasQuestionMarkOperators,
-				parsedSql.sqlFragments,
-				parsedSql.questionMarkOperatorFragmentIndexes);
-	}
-
-	@NonNull
-	private ParsedSql parsedSqlForDatabaseType() {
-		DatabaseType databaseType = this.database.getDatabaseType();
-
-		if (databaseType == DatabaseType.MYSQL || databaseType == DatabaseType.MARIA_DB) {
-			if (this.parsedSqlVariants.mysqlParseFailureMessage != null)
-				throw new IllegalArgumentException(this.parsedSqlVariants.mysqlParseFailureMessage);
-
-			return this.parsedSqlVariants.mysqlParsedSql;
-		}
-
-		if (databaseType == DatabaseType.DUCK_DB) {
-			if (this.parsedSqlVariants.duckDbParseFailureMessage != null)
-				throw new IllegalArgumentException(this.parsedSqlVariants.duckDbParseFailureMessage);
-
-			return this.parsedSqlVariants.duckDbParsedSql;
-		}
-
-		if (databaseType == DatabaseType.SQLITE) {
-			if (this.parsedSqlVariants.nonNestingBracketIdentifierParseFailureMessage != null)
-				throw new IllegalArgumentException(this.parsedSqlVariants.nonNestingBracketIdentifierParseFailureMessage);
-
-			return this.parsedSqlVariants.nonNestingBracketIdentifierParsedSql;
-		}
-
-		if (databaseType == DatabaseType.SQL_SERVER) {
-			if (this.parsedSqlVariants.bracketIdentifierParseFailureMessage != null)
-				throw new IllegalArgumentException(this.parsedSqlVariants.bracketIdentifierParseFailureMessage);
-
-			return this.parsedSqlVariants.bracketIdentifierParsedSql;
-		}
-
-		if (databaseType == DatabaseType.ORACLE || databaseType == DatabaseType.GENERIC) {
-			if (this.parsedSqlVariants.nonNestingParseFailureMessage != null)
-				throw new IllegalArgumentException(this.parsedSqlVariants.nonNestingParseFailureMessage);
-
-			return this.parsedSqlVariants.nonNestingParsedSql;
-		}
-
-		if (this.parsedSqlVariants.standardParseFailureMessage != null)
-			throw new IllegalArgumentException(this.parsedSqlVariants.standardParseFailureMessage);
-
-		return this.parsedSqlVariants.standardParsedSql;
-	}
-
-	private void validateBindingsForParsedSql(@NonNull Map<String, Object> bindings,
-																				 @NonNull ParsedSql parsedSql) {
-		requireNonNull(bindings);
-		requireNonNull(parsedSql);
-
-		for (String bindingName : bindings.keySet())
-			if (!parsedSql.distinctParameterNames.contains(bindingName))
-				throw new IllegalArgumentException(format(
-						"Named parameter '%s' is not valid for the configured database SQL syntax. SQL: %s",
-						bindingName, this.originalSql));
 	}
 
 	private void appendPlaceholders(@NonNull StringBuilder sql,

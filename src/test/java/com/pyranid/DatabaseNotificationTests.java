@@ -842,6 +842,30 @@ public class DatabaseNotificationTests {
 	}
 
 	@Test
+	public void unavailableInitialUnlistenDiscardsCandidateAndReportsMissingCapability() {
+		for (String state : List.of("0A000", "42601")) {
+			SQLException unsupported = new SQLException("UNLISTEN unavailable", state);
+			ConnectionHarness harness = new ConnectionHarness(true).failUnlistenOn(1, unsupported);
+			UnsupportedOperationException failure = Assertions.assertThrows(UnsupportedOperationException.class,
+					() -> postgresDatabase(harness, null).withNotificationSession("changed",
+							session -> Assertions.fail("Unexpected listener callback")));
+			Assertions.assertSame(unsupported, failure.getCause());
+			Assertions.assertEquals(List.of("checkout", "getAutoCommit:true", "ROLLBACK", "UNLISTEN *",
+					"abort", "close"), harness.events());
+		}
+	}
+
+	@Test
+	public void initialUnlistenStatementCloseFailureRemainsJdbcFailure() {
+		SQLException closeFailure = new SQLException("close failed", "0A000");
+		ConnectionHarness harness = new ConnectionHarness(true).failStatementCloseOn(2, closeFailure);
+		DatabaseException failure = Assertions.assertThrows(DatabaseException.class,
+				() -> postgresDatabase(harness, null).withNotificationSession("changed",
+						session -> Assertions.fail("Unexpected listener callback")));
+		Assertions.assertSame(closeFailure, failure.getCause());
+	}
+
+	@Test
 	public void registrationReportsUnavailableForEveryUnsupportedStatementState() {
 		for (String sqlState : List.of("0A000", "42601", "42883")) {
 			SQLException registrationFailure = new SQLException("LISTEN unavailable", sqlState);
