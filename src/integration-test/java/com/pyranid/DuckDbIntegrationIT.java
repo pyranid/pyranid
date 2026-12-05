@@ -16,17 +16,27 @@
 
 package com.pyranid;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import org.duckdb.DuckDBAppender;
 import org.duckdb.DuckDBConnection;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 
 import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.math.BigInteger;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLData;
+import java.sql.SQLInput;
+import java.sql.SQLOutput;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -962,6 +972,75 @@ public class DuckDbIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 						+ exception.getMessage());
 		Assertions.assertTrue(exception.isTransient());
 		Assertions.assertFalse(exception.isDeadlock());
+	}
+
+	public record NativeValue(Object c) {}
+
+	public static final class UnreadValue implements SQLData {
+		@Override public String getSQLTypeName() { return "APP.UNREAD_VALUE"; }
+		@Override public void readSQL(SQLInput input, String type) { throw new AssertionError("Unexpected SQLData read"); }
+		@Override public void writeSQL(SQLOutput output) { throw new AssertionError("Unexpected SQLData write"); }
+	}
+
+	@Test
+	public void testDuckDbConverterTypeMapChecksTheElementsOfNestedLists() {
+		// DuckDB ignores JDBC type maps, so this connection reports one to check that Pyranid's rule holds on DuckDB's value paths.
+		DataSource physical = dataSource();
+		DataSource mapped = (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(), new Class<?>[]{DataSource.class},
+				(proxy, method, args) -> {
+					Object result = invoke(physical, method, args);
+					if (!(result instanceof Connection connection)) return result;
+					return Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+							(view, operation, parameters) -> operation.getName().equals("getTypeMap")
+									? Map.of("APP.UNREAD_VALUE", UnreadValue.class) : invoke(connection, operation, parameters));
+				});
+		String refusal = "Configured JDBC type conversions require a typed raw connection for SQL ARRAY elements (STRUCT";
+		for (boolean detached : new boolean[]{false, true}) {
+			Database db = Database.with(mapped, DatabaseType.DUCK_DB)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(false).detachLobValues(detached).build()).build();
+			for (String sql : List.of("SELECT [{'a': 1}] c", "SELECT [[{'a': 1}]] c", "SELECT MAP {'k': [{'a': 1}]} c")) {
+				List<Executable> reads = List.of(() -> db.query(sql).fetchObject(Query.mapRowType()),
+						() -> db.query(sql).fetchObject(NativeValue.class));
+				for (Executable read : reads) {
+					Throwable root = Assertions.assertThrows(DatabaseException.class, read, sql);
+					while (root.getCause() != null) root = root.getCause();
+					Assertions.assertTrue(root.getMessage().startsWith(refusal), detached + " " + sql + ": " + root.getMessage());
+				}
+			}
+			Object numbers = db.query("SELECT [[1, 2]] c").fetchObject(NativeValue.class).orElseThrow().c();
+			Assertions.assertEquals("[[1, 2]]", java.util.Arrays.deepToString((Object[]) numbers), "detached " + detached);
+		}
+	}
+
+	private static Object invoke(Object target, Method method, Object[] args) throws Throwable {
+		try {
+			return method.invoke(target, args);
+		} catch (InvocationTargetException failure) {
+			throw failure.getCause();
+		}
+	}
+
+	@Test
+	public void testCancelAfterARawCallbackClosesItsStatementLeavesThePooledConnectionInPlace() throws Exception {
+		var config = new HikariConfig();
+		config.setDataSource(dataSource());
+		config.setMaximumPoolSize(1);
+		try (var pool = new HikariDataSource(config)) {
+			Database db = Database.with(pool, DatabaseType.DUCK_DB).build();
+			db.useRawConnection(connection -> {
+				try (java.sql.Statement setup = connection.createStatement()) {
+					setup.execute("CREATE TEMP TABLE pyranid_duckdb_pool_marker (id INTEGER)");
+				}
+				java.sql.Statement statement = connection.createStatement();
+				statement.close();
+				Throwable late = RepeatingCancel.failureOnAnotherThread(() -> { statement.cancel(); return null; });
+				Assertions.assertEquals("Statement is closed", Assertions.assertInstanceOf(java.sql.SQLException.class, late).getMessage());
+				return Optional.empty();
+			});
+			// DuckDB answers a cancel on a closed statement with SQLState 08003, which makes HikariCP evict the connection
+			// and its temporary table with it.
+			Assertions.assertEquals(Optional.of(0L), db.query("SELECT count(*) FROM pyranid_duckdb_pool_marker").fetchObject(Long.class));
+		}
 	}
 
 	@NonNull

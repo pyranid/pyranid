@@ -25,7 +25,7 @@ import java.util.Optional;
 
 /**
  * A single-thread view of the current JDBC row, valid only within its {@link RowMapper} callback.
- * Reading the same column multiple times through delegated or raw access depends on the driver.
+ * Reading the same column multiple times through delegated mapping or JDBC access depends on the driver.
  *
  * @since 4.10.0
  */
@@ -44,8 +44,9 @@ public sealed interface Row permits DefaultRow {
 	@NonNull <S> Optional<@NonNull S> as(@NonNull Class<S> type) throws SQLException;
 
 	/**
-	 * Gets the borrowed JDBC result set positioned on this row. Use only during the callback
-	 * on its thread. Cursor advancement, positioning and closing belong to Pyranid.
+	 * Gets a guarded JDBC view positioned on this row. The view and its JDBC children expire when this
+	 * callback returns. Pyranid advances and closes the outer cursor. A mapper may read and close a
+	 * nested cursor obtained from a column while this row is active.
 	 *
 	 * @return the current result set
 	 * @since 4.10.0

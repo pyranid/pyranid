@@ -33,15 +33,16 @@ public enum TransactionResult {
 	 * This includes a successful rollback before commit, a successful follow-up rollback after the physical commit reports a
 	 * narrowly proven serialization abort, a successful rollback after pre-commit validation or a savepoint-scope ownership conflict refused the commit
 	 * before it was issued, and a failed physical-transaction begin whose candidate connection Pyranid discarded before
-	 * application transaction work could execute. Therefore, this result does not necessarily mean that Pyranid invoked the
-	 * JDBC {@code rollback()} method.
+	 * application transaction work could execute. It also includes an implicit full SQLite rollback when Xerial's
+	 * listener provides evidence that the transaction ended and no application work committed. Pyranid can report
+	 * this result without invoking JDBC {@code rollback()}.
 	 */
 	ROLLED_BACK,
 	/**
 	 * Pyranid cannot prove the final database outcome because an issued JDBC commit failed without narrow affirmative
 	 * serialization-abort evidence followed by acknowledged rollback, or because rollback was not acknowledged after
-	 * application transaction work could have executed. A failure before JDBC commit dispatch does not make the outcome
-	 * uncertain when the follow-up rollback succeeds. Acknowledged commit or rollback retains its known database result
+	 * application transaction work could have executed. A failure before JDBC commit dispatch has a known outcome
+	 * when the follow-up rollback succeeds on the original transaction. Acknowledged commit or rollback retains its known database result
 	 * even if subsequent diagnostics fail. General serialization diagnostics, including a secondary {@code 40001} under
 	 * an uncertain primary commit failure, do not by themselves prove rollback. Validation success likewise does not prove
 	 * that a later failed commit aborted.
@@ -52,7 +53,10 @@ public enum TransactionResult {
 	 * transaction work could not have executed; Pyranid discards the candidate connection and reports {@link #ROLLED_BACK}.
 	 * A savepoint-scope ownership conflict that refuses the commit before it is issued is not {@code IN_DOUBT} when the
 	 * follow-up rollback succeeds; the database never received the commit, so Pyranid reports {@link #ROLLED_BACK}. The same
-	 * conflict followed by a failed rollback remains {@code IN_DOUBT}.
+	 * conflict followed by a failed rollback remains {@code IN_DOUBT}. SQLite also reports this result if another
+	 * Xerial listener prevented rollback confirmation and the engine has left the transaction, or if Pyranid could
+	 * not verify that the original transaction was still active. A write sent directly through an unguarded JDBC
+	 * handle after an implicit rollback can already have committed.
 	 *
 	 * @since 4.2.0
 	 */

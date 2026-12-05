@@ -36,10 +36,9 @@ import java.util.UUID;
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 4.3.0
  */
-// Oracle legitimately skips three portable tests: read-only transactions and the two temporal round-trip
-// contracts. 21 portable tests - 3 capability skips = 18.
+// Oracle skips the combined temporal test because it requires a standalone TIME column.
 @Testcontainers
-@PortableContractCoverageFloor(18)
+@PortableContractCoverageFloor(20)
 public class OracleIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 	public record OracleNumberRow(BigInteger bigValue, Integer intValue, Long longValue) {}
 
@@ -273,8 +272,7 @@ public class OracleIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 	@Override
 	protected CapabilityFlags capabilityFlags() {
 		return CapabilityFlags.builder()
-				.supportsReadOnlyTransactions(false)
-				.supportsTemporalRoundTrip(false)
+				.supportsStandaloneTimeColumn(false)
 				.hasNativeBoolean(false)
 				.build();
 	}

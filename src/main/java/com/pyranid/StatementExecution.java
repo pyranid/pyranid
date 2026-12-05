@@ -18,9 +18,13 @@ package com.pyranid;
 
 import org.jspecify.annotations.Nullable;
 
+import java.sql.Array;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.IdentityHashMap;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
@@ -34,13 +38,20 @@ final class StatementExecution {
 	private final LongSupplier clock;
 	private final long started;
 	private final Optional<Transaction> transaction;
+	private final @Nullable Transaction sqliteTransaction;
 	private final ReentrantLock lock;
 	private boolean locked;
 	private boolean closed;
+	private GuardedJdbcValue.@Nullable TypeMap typeMap;
+	private @Nullable ResultSet activeRows;
+	private boolean mappedColumnsChecked;
 	private Connection connection;
 	private long heldSince;
 	private Duration acquisitionDuration;
 	private Duration elapsedDuration;
+	// Only guards supplied by this execution may be delegated back to its trusted default binder or mapper.
+	private @Nullable IdentityHashMap<Object, Object> callbackDelegates;
+	private @Nullable StatementCancellation cancellation;
 
 	StatementExecution(StatementContext<?> context, StatementConnections connections, MetricsCollectorDispatcher metrics) {
 		this(context, connections, metrics, System::nanoTime);
@@ -54,6 +65,8 @@ final class StatementExecution {
 		this.connections = connections;
 		this.metrics = metrics;
 		this.transaction = connections.currentTransaction();
+		Transaction owner = this.transaction.orElse(null);
+		this.sqliteTransaction = owner != null && owner.getDatabaseType() == DatabaseType.SQLITE ? owner : null;
 		this.lock = this.transaction.map(Transaction::getConnectionLock).orElse(null);
 	}
 
@@ -111,13 +124,121 @@ final class StatementExecution {
 	}
 
 	void checkSqliteTransaction() {
-		if (this.transaction.isPresent()) this.transaction.get().checkSqliteTransaction();
+		if (this.sqliteTransaction != null) this.sqliteTransaction.checkSqliteTransaction();
+	}
+
+	boolean beforeSqliteFailureDiagnostics() {
+		return this.sqliteTransaction != null && this.connection != null && this.locked && this.lock.isHeldByCurrentThread()
+				&& this.sqliteTransaction.beforeSqliteFailureDiagnostics();
+	}
+
+	void recordSqliteReportedFailure(Throwable failure) {
+		if (this.sqliteTransaction != null) this.sqliteTransaction.recordSqliteReportedFailure(failure);
+	}
+
+	DatabaseException statementFailure(Throwable failure) {
+		return Database.databaseExceptionWithStatementContext(this, this.context, null, failure);
+	}
+
+	DatabaseException rowMappingFailure(Throwable failure) {
+		return Database.databaseExceptionWithStatementContext(this, this.context, this.context.rowMappingFailureMessage(), failure);
+	}
+
+	// Stepping a SQLite cursor can execute user-defined functions after a row mapper has reentered JDBC.
+	boolean nextResultSetRow(ResultSet rows) throws SQLException {
+		checkSqliteTransaction();
+		boolean hasRow = rows.next();
+		if (hasRow) {
+			if (this.typeMap == null) this.typeMap = GuardedJdbcValue.configuredTypeMap(this.connection);
+			if (this.activeRows != rows) {
+				this.activeRows = rows;
+				this.mappedColumnsChecked = false;
+			}
+		}
+		return hasRow;
+	}
+
+	void checkMappedColumns(ResultSet rows) throws SQLException {
+		GuardedJdbcValue.TypeMap types = this.typeMap;
+		if (types != null && types.hasConverters() && this.activeRows == rows && !this.mappedColumnsChecked) {
+			GuardedJdbcValue.checkTypeMappedColumns(rows, types);
+			this.mappedColumnsChecked = true;
+		}
+	}
+
+	/** Built-in mapping reads array elements without a type map argument, so the connection's map would apply. */
+	void checkArrayElements(Array array) throws SQLException {
+		if (this.typeMap == null) this.typeMap = GuardedJdbcValue.configuredTypeMap(this.connection);
+		if (!this.typeMap.hasConverters()) return;
+		try {
+			GuardedJdbcValue.checkArrayElements(array, this.typeMap);
+		} catch (GuardedJdbcValue.ConversionRefusal refusal) {
+			// Array extraction wraps its own failures without the statement, which the error should name.
+			throw rowMappingFailure(refusal);
+		}
+	}
+
+	/** A returned array reads its elements with an empty type map, so the connection's map must not apply to them. */
+	void checkReturnedArrays(Object value) throws SQLException {
+		if (this.typeMap == null) this.typeMap = GuardedJdbcValue.configuredTypeMap(this.connection);
+		if (!this.typeMap.hasConverters()) return;
+		try {
+			GuardedJdbcValue.checkContainedArrays(value, this.typeMap);
+		} catch (GuardedJdbcValue.ConversionRefusal refusal) {
+			throw rowMappingFailure(refusal);
+		}
+	}
+
+	boolean typeMapsUnsupported() {
+		return this.typeMap != null && this.typeMap.unsupported();
+	}
+
+	void checkSqliteFallback(Throwable failure) {
+		if (this.sqliteTransaction != null) this.sqliteTransaction.checkSqliteExecutionFallback(failure);
 	}
 
 	void requireCompletionValidation() {
-		if (this.connection != null && this.transaction.isPresent() && this.locked
-				&& this.lock.isHeldByCurrentThread())
+		if (this.connection != null && this.transaction.isPresent() && this.locked && this.lock.isHeldByCurrentThread())
 			this.transaction.get().requireCompletionValidation();
+	}
+
+	<T> JdbcCallbackContext.Guard<T> guard(Class<T> type, T jdbc) {
+		PyranidRawConnection handle = callbackConnection();
+		return registerGuard(handle.guardCallback(type, jdbc), jdbc, handle);
+	}
+
+	JdbcCallbackContext.Guard<PreparedStatement> guardCustomizer(PreparedStatement statement) {
+		PyranidRawConnection handle = callbackConnection();
+		this.cancellation = new StatementCancellation(statement);
+		return registerGuard(handle.guardCustomizer(statement, this.cancellation), statement, handle);
+	}
+
+	void finishCancellation() {
+		if (this.cancellation != null) {
+			this.cancellation.release();
+			this.cancellation = null;
+		}
+	}
+
+	private PyranidRawConnection callbackConnection() {
+		requireCompletionValidation();
+		checkSqliteTransaction();
+		return new PyranidRawConnection(this.connection, this.sqliteTransaction, this.typeMap);
+	}
+
+	private <T> JdbcCallbackContext.Guard<T> registerGuard(T guarded, T jdbc, PyranidRawConnection handle) {
+		if (this.callbackDelegates == null) this.callbackDelegates = new IdentityHashMap<>();
+		this.callbackDelegates.put(guarded, jdbc);
+		return new JdbcCallbackContext.Guard<>(guarded, handle, this);
+	}
+
+	<T> T delegate(Class<T> type, T jdbc) {
+		Object raw = this.callbackDelegates == null ? null : this.callbackDelegates.get(jdbc);
+		return raw == null ? jdbc : type.cast(raw);
+	}
+
+	void releaseGuard(Object jdbc) {
+		if (this.callbackDelegates != null) this.callbackDelegates.remove(jdbc);
 	}
 
 	@Nullable
@@ -146,6 +267,7 @@ final class StatementExecution {
 		if (this.closed) return failure;
 		assertCloseThread();
 		this.closed = true;
+		this.activeRows = null;
 		try {
 			if (this.connection != null && this.transaction.isEmpty()) {
 				Duration held = since(this.heldSince);

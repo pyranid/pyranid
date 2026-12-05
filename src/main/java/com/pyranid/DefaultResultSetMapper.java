@@ -389,9 +389,9 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		for (CustomColumnMapper mapper : mappers) {
 			CustomColumnMapper.MappingResult mappingResult;
 
-			try {
-				JdbcCallbackContext.requireValidation();
-				mappingResult = mapper.map(statementContext, resultSet, resultSetValue, targetType, columnIndex, columnLabel, instanceProvider);
+			try (var callback = JdbcCallbackContext.guard(ResultSet.class, resultSet)) {
+				mappingResult = mapper.map(statementContext, callback.jdbc(), callback.guard(Object.class, resultSetValue),
+						targetType, columnIndex, columnLabel, instanceProvider);
 			} catch (SQLException e) {
 				throw DatabaseException.wrapSafely(DatabaseException.messageSafely(e, "Unable to map custom JDBC column"),
 						e, DatabaseDialect.forExceptionCause(e));
@@ -677,6 +677,9 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		requireNonNull(resultSetRowType);
 		requireNonNull(instanceProvider);
 
+		// A custom row mapper may delegate its guarded cursor back to the standard mapper.
+		resultSet = JdbcCallbackContext.delegate(ResultSet.class, resultSet);
+		JdbcCallbackContext.checkMappedColumns(resultSet);
 		ResultSetMetaData resultSetMetaData = resultSet.getMetaData();
 
 		// Map row target: return the row as an insertion-ordered (column-ordered) map of
@@ -750,11 +753,10 @@ class DefaultResultSetMapper implements ResultSetMapper {
 
 				Object columnValue = extractColumnValue(resultSetMetaData, statementContext, resultSet, i, resources).orElse(null);
 
-				// Match record/bean mapping: unwrap driver-specific wrappers (e.g. PostgreSQL PGobject for
-				// JSONB/vector columns becomes its String form) so map rows never carry raw driver objects
+				// Apply dialect normalization before restricting JDBC handles returned as column values.
 				if (columnValue != null)
-					columnValue = resources.nativeValue(columnValue, statementContext.getDatabaseDialect(),
-							resultSetMetaData.getColumnType(i), "column '" + rawLabel + "'");
+					columnValue = resources.mappedValue(resources.nativeValue(columnValue, statementContext.getDatabaseDialect(),
+							resultSetMetaData.getColumnType(i), "column '" + rawLabel + "'"));
 
 				row.put(label, columnValue);
 			}
@@ -1187,8 +1189,11 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			value = readDetachedColumn(resultSet, resultSetMetaData, 1, resultClass, customRawRead, customRaw, resources);
 		} else if (resultClass.isArray() || resultClass == List.class || resultClass == Set.class
 				|| resultClass.isEnum() || resultClass == UUID.class || resultClass == Year.class || resultClass == Object.class
+				|| (ResultSet.class.isAssignableFrom(resultClass) && JdbcCallbackContext.current() != null)
 				|| resultClass == java.sql.Blob.class || resultClass == java.sql.Clob.class || resultClass == java.sql.NClob.class) {
-			value = customRawRead && (resultClass.isArray() || resultClass == List.class || resultClass == Set.class)
+			// pgjdbc consumes a refcursor's portal on the first getObject().
+			value = customRawRead && (customRaw instanceof ResultSet || resultClass.isArray()
+					|| resultClass == List.class || resultClass == Set.class)
 					? customRaw : resultSet.getObject(1);
 		} else if (isJavaTimeTarget(resultClass) && isCharacterSqlType(resultSetMetaData.getColumnType(1))) {
 			// Drivers may normalize invalid calendar fields in typed getters. Keep the original text
@@ -1256,6 +1261,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			value = resources.detachLobs(value, resources.scalarJdbcType(resultSet, resultSetMetaData), "scalar Object value");
 		if (standardType && ((resultClass == Object.class && !this.detachLobValues) || resultClass == java.sql.Blob.class
 				|| resultClass == java.sql.Clob.class || resultClass == java.sql.NClob.class)) resources.borrow(value);
+		if (standardType && resultClass == Object.class) value = resources.mappedValue(value);
 		return new StandardTypeResult(value, standardType);
 	}
 
@@ -1617,7 +1623,10 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		// Keep this shared identity path small enough to inline. Floating-point conversions still
 		// undergo overflow checks; containers still undergo recursive element conversion.
 		if (isIdentityScalar(resultSetValue, targetClass)) return resultSetValue;
-		return convertDetachedValueSlow(statementContext, resultSetValue, targetType, resources);
+		Object converted = convertDetachedValueSlow(statementContext, resultSetValue, targetType, resources);
+		// A matching target (including Object) can pass a driver value through unchanged.
+		// Constructed records/containers have already converted their individual components.
+		return converted == resultSetValue ? resources.mappedValue(converted) : converted;
 	}
 
 	private static boolean isIdentityScalar(Object value, Class<?> targetClass) {
@@ -2269,6 +2278,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		Throwable thrown = null;
 
 		try {
+			JdbcCallbackContext.checkArrayElements(sqlArray);
 			values = sqlArray.getArray();
 			int baseType = Types.OTHER;
 			try {
@@ -2486,7 +2496,8 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		Class<?> targetClass = boxedClass(targetType.getRawClass());
 
 		if (targetClass == Object.class)
-			return resources.nativeValue(value, statementContext.getDatabaseDialect(), jdbcType, "SQL ARRAY element " + elementIndex);
+			return resources.mappedValue(resources.nativeValue(value, statementContext.getDatabaseDialect(), jdbcType,
+					"SQL ARRAY element " + elementIndex));
 		// A driver may already expose a CLOB/BLOB element as String/byte[]. Preserve the
 		// configured typed-LOB bound before the matching-value identity fast path returns it.
 		if (MappingResources.requiresMaterialization(value, targetClass, jdbcType))
@@ -2496,7 +2507,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		if (targetClass.isInstance(value) && !requiresRecursiveContainerConversion(targetType)
 				&& !(value.getClass().isArray() && (targetType.isArray() || targetType.isList() || targetType.isSet()))) {
 			resources.borrow(value);
-			return value;
+			return resources.mappedValue(value);
 		}
 
 		Object converted = convertResultSetValueToTargetType(statementContext, value, targetType, resources);
@@ -2995,7 +3006,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		String normalized = trimmed.replace(' ', 'T');
 
 		try {
-			return OffsetDateTime.parse(normalized).toInstant();
+			return OffsetDateTime.parse(normalized, DateTimeFormatter.ISO_ZONED_DATE_TIME).toInstant();
 		} catch (DateTimeParseException ignored) {
 		}
 		if (hasIsoTimestampOffset(trimmed)) {
@@ -3022,7 +3033,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		String normalized = trimmed.replace(' ', 'T');
 
 		try {
-			return OffsetDateTime.parse(normalized);
+			return OffsetDateTime.parse(normalized, DateTimeFormatter.ISO_ZONED_DATE_TIME);
 		} catch (DateTimeParseException ignored) {
 		}
 
@@ -3574,7 +3585,8 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			if (raw instanceof Instant inst) return inst.atZone(ctx.getTimeZone()).toLocalDateTime();
 			if (raw instanceof String s) {
 				try {
-					return OffsetDateTime.parse(s.trim().replace(' ', 'T')).atZoneSameInstant(ctx.getTimeZone()).toLocalDateTime();
+					return OffsetDateTime.parse(s.trim().replace(' ', 'T'), DateTimeFormatter.ISO_ZONED_DATE_TIME)
+							.atZoneSameInstant(ctx.getTimeZone()).toLocalDateTime();
 				} catch (DateTimeParseException ignore) {
 				}
 				if (hasIsoTimestampOffset(s))

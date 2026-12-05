@@ -18,6 +18,9 @@ package com.pyranid;
 
 import org.jspecify.annotations.Nullable;
 
+import java.sql.Array;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.function.Supplier;
 
 /** Carries a statement's captured connection owner through nested JDBC callback dispatch. */
@@ -25,6 +28,10 @@ final class JdbcCallbackContext {
 	private static final ThreadLocal<StatementExecution> CURRENT = new ThreadLocal<>();
 
 	private JdbcCallbackContext() {}
+
+	static @Nullable StatementExecution current() {
+		return CURRENT.get();
+	}
 
 	static Scope activate(StatementExecution execution) {
 		StatementExecution previous = CURRENT.get();
@@ -38,15 +45,68 @@ final class JdbcCallbackContext {
 		if (execution != null) execution.requireCompletionValidation();
 	}
 
+	static <T> Guard<T> guard(Class<T> type, T jdbc) {
+		StatementExecution execution = CURRENT.get();
+		return execution == null ? new Guard<>(jdbc, null, null) : execution.guard(type, jdbc);
+	}
+
+	static <T> T delegate(Class<T> type, T jdbc) {
+		StatementExecution execution = CURRENT.get();
+		return execution == null ? jdbc : execution.delegate(type, jdbc);
+	}
+
+	static final class Guard<T> implements AutoCloseable {
+		private final T jdbc;
+		private final @Nullable PyranidRawConnection handle;
+		private final @Nullable StatementExecution execution;
+
+		Guard(T jdbc, @Nullable PyranidRawConnection handle, @Nullable StatementExecution execution) {
+			this.jdbc = jdbc;
+			this.handle = handle;
+			this.execution = execution;
+		}
+
+		T jdbc() { return this.jdbc; }
+
+		<R> R guard(Class<R> type, R value) {
+			return this.handle == null ? value : this.handle.guard(type, value);
+		}
+
+		@Override public void close() {
+			if (this.handle != null) this.handle.release();
+			if (this.execution != null) this.execution.releaseGuard(this.jdbc);
+		}
+	}
+
 	@Nullable
 	static DatabaseException prepareCapabilityFailure(Supplier<DatabaseException> failure) {
 		StatementExecution execution = CURRENT.get();
 		return execution == null ? null : execution.prepareCapabilityFailure(failure);
 	}
 
+	static void checkMappedColumns(ResultSet rows) throws SQLException {
+		StatementExecution execution = CURRENT.get();
+		if (execution != null) execution.checkMappedColumns(rows);
+	}
+
+	static void checkArrayElements(Array array) throws SQLException {
+		StatementExecution execution = CURRENT.get();
+		if (execution != null) execution.checkArrayElements(array);
+	}
+
 	static void checkSqliteTransaction() {
 		StatementExecution execution = CURRENT.get();
 		if (execution != null) execution.checkSqliteTransaction();
+	}
+
+	static void beforeSqliteFailureDiagnostics() {
+		StatementExecution execution = CURRENT.get();
+		if (execution != null) execution.beforeSqliteFailureDiagnostics();
+	}
+
+	static void checkSqliteFallback(Throwable failure) {
+		StatementExecution execution = CURRENT.get();
+		if (execution != null) execution.checkSqliteFallback(failure);
 	}
 
 	static void recordFailure(Throwable failure) {

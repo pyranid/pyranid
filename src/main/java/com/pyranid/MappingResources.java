@@ -48,6 +48,7 @@ final class MappingResources implements AutoCloseable {
 	private final @Nullable MappingResources parent;
 	private @Nullable Map<Object, Object> materialized;
 	private @Nullable Map<Object, Object> detachedContainers;
+	private @Nullable Map<Object, Object> mappedValues;
 	private @Nullable Map<Object, Object> arrayTypes;
 	private @Nullable Map<Array, SqlArrayExtraction> sqlArrayExtractions;
 	private @Nullable Map<Object, String> containerTypeNames;
@@ -343,6 +344,24 @@ final class MappingResources implements AutoCloseable {
 
 	boolean detachesLobValues() { return this.detachLobValues; }
 
+	/** Reuses a JDBC view when multiple column bindings read the same source object. */
+	@Nullable Object mappedValue(@Nullable Object value) {
+		StatementExecution execution = JdbcCallbackContext.current();
+		if (value == null || execution == null) return value;
+		if (this.mappedValues != null && this.mappedValues.containsKey(value)) return this.mappedValues.get(value);
+		try {
+			execution.checkReturnedArrays(value);
+		} catch (SQLException failure) {
+			throw DatabaseException.wrapSafely("Unable to return JDBC Array value", failure, DatabaseDialect.forExceptionCause(failure));
+		}
+		Object mapped = PyranidRawConnection.guardMappedValue(value);
+		if (mapped != value) {
+			if (this.mappedValues == null) this.mappedValues = new IdentityHashMap<>();
+			this.mappedValues.put(value, mapped);
+		}
+		return mapped;
+	}
+
 	/** Copies native Java containers while preserving aliases/cycles and detaching every visible LOB. */
 	@Nullable Object detachLobs(@Nullable Object value, int jdbcType, String location) {
 		if (value == null) return null;
@@ -548,6 +567,7 @@ final class MappingResources implements AutoCloseable {
 			this.borrowed = null;
 			this.materialized = null;
 			this.detachedContainers = null;
+			this.mappedValues = null;
 			this.arrayTypes = null;
 			this.sqlArrayExtractions = null;
 			this.containerTypeNames = null;

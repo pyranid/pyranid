@@ -24,8 +24,10 @@ import org.junit.jupiter.api.Test;
 import javax.sql.DataSource;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -53,6 +55,31 @@ public class RawConnectionOperationTests {
 		};
 
 		Assertions.assertEquals(Optional.of("HSQL Database Engine"), database.useRawConnection(operation));
+	}
+
+	@Test
+	public void testConnectionClassGuardsTheTransactionAndExpiresWhenTheCallbackReturns() {
+		Database database = database("rawConnectionExplicitStandard");
+		database.query("CREATE TABLE entries (id INTEGER)").execute();
+		database.transaction(() -> {
+			Connection retained = database.useRawConnection(Connection.class, connection -> {
+				Assertions.assertFalse(connection.getAutoCommit());
+				Assertions.assertThrows(IllegalStateException.class, connection::commit);
+				Assertions.assertThrows(IllegalStateException.class, connection::close);
+				Assertions.assertThrows(SQLException.class, () -> connection.unwrap(JDBCConnection.class));
+				Assertions.assertSame(connection, connection.getMetaData().getConnection());
+				try (PreparedStatement insert = connection.prepareStatement("INSERT INTO entries VALUES (1)")) {
+					Assertions.assertSame(connection, insert.getConnection());
+					Assertions.assertEquals(1, insert.executeUpdate());
+				}
+				return Optional.of(connection);
+			}).orElseThrow();
+
+			Assertions.assertThrows(IllegalStateException.class, retained::getAutoCommit);
+			Assertions.assertEquals(Optional.of(1), database.query("SELECT id FROM entries").fetchObject(Integer.class));
+			database.currentTransaction().orElseThrow().setRollbackOnly(true);
+		});
+		Assertions.assertTrue(database.query("SELECT id FROM entries").fetchList(Integer.class).isEmpty());
 	}
 
 	@Test
@@ -176,6 +203,51 @@ public class RawConnectionOperationTests {
 				() -> database.useRawConnection(null, connection -> Optional.empty()));
 		Assertions.assertThrows(NullPointerException.class,
 				() -> database.useRawConnection(JDBCConnection.class, null));
+	}
+
+	@Test
+	public void metadataReaderUsesAnIndependentGuardThatExpiresWhenTheReaderReturns() {
+		Database db = database("rawMetadataGuard");
+		AtomicReference<DatabaseMetaData> retainedMetadata = new AtomicReference<>();
+		AtomicReference<Connection> retainedConnection = new AtomicReference<>();
+		db.transaction(() -> db.useRawConnection(owner -> {
+			Assertions.assertFalse(owner.getAutoCommit());
+			db.readDatabaseMetaData(metadata -> {
+				Connection connection = metadata.getConnection();
+				Assertions.assertTrue(connection.getAutoCommit());
+				Assertions.assertThrows(IllegalStateException.class, connection::close);
+				Assertions.assertThrows(SQLException.class, () -> connection.unwrap(JDBCConnection.class));
+				retainedMetadata.set(metadata);
+				retainedConnection.set(connection);
+			});
+			Assertions.assertThrows(IllegalStateException.class, retainedMetadata.get()::getConnection);
+			Assertions.assertThrows(IllegalStateException.class, retainedConnection.get()::getAutoCommit);
+			Assertions.assertFalse(owner.getAutoCommit());
+			return Optional.empty();
+		}));
+	}
+
+	@Test
+	@SuppressWarnings({"rawtypes", "unchecked"}) // Callers using erased class tokens must still explicitly request a Connection subtype.
+	public void unrelatedClassTokenCannotOptIntoDriverAccess() {
+		Database db = database("rawErasedToken");
+		Assertions.assertThrows(IllegalArgumentException.class,
+				() -> db.useRawConnection((Class) Object.class, connection -> Assertions.fail("unexpected driver connection")));
+	}
+
+	@Test
+	public void transactionSavepointExposesOnlyStandardAccessAndCanStillBeRestored() {
+		Database db = database("rawSavepoint");
+		db.query("CREATE TABLE entries (id INTEGER)").execute();
+		db.transaction(() -> {
+			Transaction tx = db.currentTransaction().orElseThrow();
+			Savepoint mark = tx.createSavepoint();
+			Assertions.assertFalse(mark instanceof org.hsqldb.jdbc.JDBCSavepoint);
+			tx.releaseSavepoint(tx.createSavepoint());
+			db.query("INSERT INTO entries VALUES (1)").execute();
+			tx.rollback(mark);
+		});
+		Assertions.assertTrue(db.query("SELECT id FROM entries").fetchList(Integer.class).isEmpty());
 	}
 
 	private Database database(String name) {

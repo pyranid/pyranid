@@ -98,10 +98,9 @@ public final class Parameters {
 	 * use {@link #arrayOf(Class, Object)} instead.
 	 *
 	 * <p>
-	 * When every non-null element has the same runtime class, that class is the component type of the
-	 * returned array. Empty, all-null and mixed-class lists use {@code Object[]}. Use
-	 * {@link SqlArrayParameter#getElementList()} for any list, or {@link #sqlArrayOf(String, Class, List)}
-	 * when the returned array must have a declared component type.
+	 * This factory snapshots a non-null list into an {@code Object[]}. Use
+	 * {@link SqlArrayParameter#getElementList()} to read the elements as a typed list, or
+	 * {@link #sqlArrayOf(String, Class, List)} to specify the runtime component type of the array.
 	 *
 	 * @param baseTypeName the SQL element type name
 	 * @param list         the list whose elements will be used to populate the SQL ARRAY
@@ -112,25 +111,9 @@ public final class Parameters {
 	public static <E extends @Nullable Object> SqlArrayParameter<@NonNull E> sqlArrayOf(@NonNull String baseTypeName,
 														@Nullable List<E> list) {
 		requireNonNull(baseTypeName);
-		if (list == null) return new DefaultSqlArrayParameter<>(baseTypeName, null);
-		Object[] snapshot = list.toArray();
-		Class<?> component = null;
-		for (Object element : snapshot) {
-			if (element == null) continue;
-			if (component == null) component = element.getClass();
-			else if (component != element.getClass()) {
-				component = Object.class;
-				break;
-			}
-		}
-		if (component != null && component != Object.class) {
-			Object[] typed = (Object[]) Array.newInstance(component, snapshot.length);
-			System.arraycopy(snapshot, 0, typed, 0, snapshot.length);
-			snapshot = typed;
-		}
-		// The legacy signature has no element token for an empty or heterogeneous list.
+		// The list-only factory has always exposed its snapshot as an Object[] at runtime.
 		@SuppressWarnings("unchecked")
-		E[] elements = (E[]) snapshot;
+		E[] elements = list == null ? null : (E[]) list.toArray();
 		return new DefaultSqlArrayParameter<>(baseTypeName, elements);
 	}
 

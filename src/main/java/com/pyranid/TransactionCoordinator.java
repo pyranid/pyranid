@@ -195,6 +195,7 @@ final class TransactionCoordinator {
 				if (transaction.isRollbackOnly()) {
 					rollbackAttempted = true;
 					transaction.rollback();
+					if (transaction.sqliteOutcomeUncertain()) throw transaction.uncertainSqliteRefusal();
 				} else {
 					try {
 						transaction.commit();
@@ -261,8 +262,8 @@ final class TransactionCoordinator {
 			boolean physicalRollbackKnown = !rollbackFailed || transaction.didPhysicalRollbackSucceed();
 			boolean commitSerializationFailureRolledBack = commitFailed && physicalRollbackKnown
 					&& transaction.didCommitFailWithSerializationFailure();
-			boolean transactionOutcomeIndeterminate =
-					(commitFailed && !commitSerializationFailureRolledBack)
+			boolean transactionOutcomeIndeterminate = transaction.sqliteOutcomeUncertain()
+							|| (commitFailed && !commitSerializationFailureRolledBack)
 							|| (!physicalRollbackKnown && transaction.couldApplicationWorkHaveExecuted());
 			boolean discardConnection = completionFailed || transaction.didPhysicalTransactionBeginFail();
 			TransactionResult result = transactionResult(committed, transactionOutcomeIndeterminate);
@@ -407,7 +408,7 @@ final class TransactionCoordinator {
 																		 @Nullable Throwable cleanupFailure,
 																		 boolean discardConnection) {
 		requireNonNull(transaction);
-		boolean abortRequired = discardConnection;
+		boolean abortRequired = discardConnection || transaction.requiresDiscardAfterSqliteRollback();
 		try {
 			transaction.detachSqliteRollbackMonitor();
 		} catch (Throwable failure) {

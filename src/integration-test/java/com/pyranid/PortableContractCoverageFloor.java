@@ -22,10 +22,8 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Per-leg override of the minimum number of inherited portable contract tests an integration leg must
- * execute (not skip). The default floor assumes at most two capability-based skips; a leg whose database
- * legitimately cannot run more of the portable contract declares its own floor here, with a comment
- * enumerating each capability-based skip, so other legs keep the stricter default.
+ * Minimum number of inherited portable contract tests an integration suite must execute.
+ * Each suite that overrides the default documents its expected capability-based skips.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 4.7.0

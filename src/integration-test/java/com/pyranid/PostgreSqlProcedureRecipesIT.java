@@ -19,8 +19,10 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -38,6 +40,10 @@ class PostgreSqlProcedureRecipesIT {
 	public record CallOutput(Integer doubled, String echoed) {}
 	public record CursorRow(int item, String label, int backendPid) {}
 	public record CursorResult(int backendPid, List<CursorRow> rows) {}
+	public record NativeColumn(Object value) {}
+	public static class NativeBean {
+		public void setValue(Object value) { fail("A live JDBC cursor reached the bean setter"); }
+	}
 
 	@Test
 	void nativeCallUsesLiteralNullPlaceholdersAndReturnsTheOutParameterRow() {
@@ -114,6 +120,84 @@ class PostgreSqlProcedureRecipesIT {
 					() -> fetchCursor(database, schema, "autocommit", ResultSetMapper.withDefaultConfiguration(), new InstanceProvider() {}));
 			assertEquals("34000", expired.getSqlState().orElseThrow());
 		} finally { dropSchema(database, schema); }
+	}
+
+	@Test
+	void builtInMappingRejectsLiveRefcursorsAndRowMappingCanConsumeThem() {
+		Database database = database(false);
+		String schema = createSchema(database);
+		try {
+			createCursorFunction(database, schema);
+			String sql = "SELECT " + schema + ".open_cursor('mapped') AS value";
+			for (boolean cached : new boolean[]{false, true}) {
+				ResultSetMapper mapper = ResultSetMapper.withPlanCachingEnabled(cached).build();
+				for (Class<?> target : List.of(Object.class, Map.class, NativeColumn.class, NativeBean.class, ResultSet.class)) {
+					DatabaseException failure = assertThrows(DatabaseException.class, () -> database.transaction(() ->
+							database.query(sql).resultSetMapper(mapper).fetchObject(target)));
+					assertTrue(failure.getMessage().contains("row.resultSet()"), failure::getMessage);
+				}
+				assertThrows(DatabaseException.class, () -> database.transaction(() ->
+						database.query(sql).resultSetMapper(mapper).fetchObject(row -> row.as(NativeColumn.class))));
+			}
+			int first = database.transaction(() -> database.query(sql).fetchObject(row -> {
+				try (ResultSet nested = (ResultSet) row.resultSet().getObject(1)) {
+					assertTrue(nested.next());
+					assertThrows(IllegalStateException.class, nested.getStatement().getConnection()::commit);
+					return Optional.of(nested.getInt(1));
+				}
+			})).orElseThrow();
+			assertEquals(1, first);
+		} finally { dropSchema(database, schema); }
+	}
+
+	@Test
+	void customColumnMapperCanReadItsGuardedCursorValueDuringTheCallback() {
+		Database database = database(false);
+		String schema = createSchema(database);
+		try {
+			createCursorFunction(database, schema);
+			AtomicReference<ResultSet> seen = new AtomicReference<>();
+			CustomColumnMapper column = new CustomColumnMapper() {
+				@Override public Boolean appliesTo(TargetType target) {
+					return target.matchesClass(Integer.class) || target.matchesClass(Object.class);
+				}
+				@Override public MappingResult map(StatementContext<?> context, ResultSet rows, Object raw,
+						TargetType target, Integer index, String label, InstanceProvider instances) throws SQLException {
+					assertThrows(IllegalStateException.class, rows.getStatement().getConnection()::commit);
+					if (target.matchesClass(Object.class)) return MappingResult.fallback();
+					try (ResultSet cursor = assertInstanceOf(ResultSet.class, raw)) {
+						seen.set(cursor);
+						assertFalse(cursor.isWrapperFor(org.postgresql.jdbc.PgResultSet.class));
+						assertThrows(IllegalStateException.class, cursor.getStatement().getConnection()::commit);
+						assertTrue(cursor.next());
+						return MappingResult.of(cursor.getInt(1));
+					}
+				}
+			};
+			ResultSetMapper mapper = ResultSetMapper.withCustomColumnMappers(List.of(column)).build();
+			int first = database.transaction(() -> database.query("SELECT " + schema + ".open_cursor('custom')")
+					.resultSetMapper(mapper).fetchObject(Integer.class)).orElseThrow();
+			assertEquals(1, first);
+			assertThrows(IllegalStateException.class, () -> seen.get().getStatement());
+			DatabaseException refusal = assertThrows(DatabaseException.class, () -> database.transaction(() ->
+					database.query("SELECT " + schema + ".open_cursor('fallback')").resultSetMapper(mapper).fetchObject(Object.class)));
+			assertTrue(refusal.getMessage().contains("row.resultSet()"), refusal::getMessage);
+		} finally { dropSchema(database, schema); }
+	}
+
+	@Test
+	void scalarSqlArrayExposesItsElementsAndKeepsTheDriverConnectionPrivate() {
+		Database database = database(false);
+		database.transaction(() -> {
+			java.sql.Array value = assertInstanceOf(java.sql.Array.class,
+					database.query("SELECT ARRAY[1,2]").fetchObject(Object.class).orElseThrow());
+			try {
+				assertFalse(value instanceof org.postgresql.jdbc.PgArray);
+				assertArrayEquals(new Integer[]{1, 2}, (Integer[]) value.getArray());
+				assertEquals(Optional.of(2), database.query("SELECT cardinality(:value)").bind("value", value).fetchObject(Integer.class));
+				assertThrows(SQLException.class, value::getResultSet);
+			} finally { value.free(); }
+		});
 	}
 
 	@Test

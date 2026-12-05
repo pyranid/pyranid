@@ -25,6 +25,9 @@ import java.sql.SQLException;
 /**
  * Enables {@link java.sql.PreparedStatement} parameter binding customization via {@link PreparedStatementBinder}.
  *
+ * During a Pyranid query, both value and typed-null callbacks receive guarded JDBC statements.
+ * Consume JDBC objects reached through the statement within the callback, on its thread.
+ *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 3.0.0
  */

@@ -248,7 +248,13 @@ public interface Query {
 	 * <p>
 	 * For driver-specific cancellation beyond {@link #queryTimeout(Duration)}, application code may capture the
 	 * {@link java.sql.PreparedStatement} here and call {@link java.sql.Statement#cancel()} from its own cancellation path.
-	 * Cancellation behavior is JDBC-driver-specific.
+	 * Only cancellation remains available on that view after this callback returns, including from another thread.
+	 * Until Pyranid starts closing the statement, the driver determines what a cancel does. That includes the time
+	 * Pyranid spends closing the statement's results, which some drivers do by reading the rest of a result that a
+	 * stream stopped early. After that, {@code cancel()} throws {@link java.sql.SQLException} without reaching the
+	 * driver, as JDBC specifies for a closed statement, so a cancellation path that catches {@code SQLException} can
+	 * safely lose the race with completion. Other calls on the view, and on JDBC objects obtained from it, work only on
+	 * the callback's thread, during the callback.
 	 *
 	 * @param preparedStatementCustomizer customization callback
 	 * @return this builder, for chaining

@@ -435,8 +435,9 @@ final class DefaultQuery implements Query {
 			applyPreparedStatementSettings(preparedStatement, this.queryTimeout, this.fetchSize, this.maxRows);
 
 			if (this.preparedStatementCustomizer != null) {
-				JdbcCallbackContext.requireValidation();
-				this.preparedStatementCustomizer.customize(statementContext, preparedStatement);
+				try (var callback = requireNonNull(JdbcCallbackContext.current()).guardCustomizer(preparedStatement)) {
+					this.preparedStatementCustomizer.customize(statementContext, callback.jdbc());
+				}
 			}
 		};
 	}

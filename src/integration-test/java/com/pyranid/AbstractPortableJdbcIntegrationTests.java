@@ -55,9 +55,7 @@ import static java.util.Objects.requireNonNull;
 
 @ExtendWith(AbstractPortableJdbcIntegrationTests.PortableCoverageGuard.class)
 abstract class AbstractPortableJdbcIntegrationTests {
-	// Global floor for legs without a @PortableContractCoverageFloor override. This is a blunt numeric
-	// guard against accidental mass-skips, not a per-flag validation; legs whose databases legitimately
-	// skip more portable tests declare a lower floor explicitly so every other leg keeps this default.
+	// Each integration suite can set its own minimum with @PortableContractCoverageFloor.
 	private static final int MINIMUM_EXECUTED_PORTABLE_CONTRACT_TESTS = 19;
 	private static final ConcurrentMap<Class<?>, PortableCoverage> PORTABLE_COVERAGE = new ConcurrentHashMap<>();
 
@@ -246,7 +244,7 @@ abstract class AbstractPortableJdbcIntegrationTests {
 
 	@Test
 	public void testTemporalRoundTrip() {
-		Assumptions.assumeTrue(capabilityFlags().supportsTemporalRoundTrip());
+		Assumptions.assumeTrue(capabilityFlags().supportsStandaloneTimeColumn(), "This test creates a standalone TIME column");
 
 		Database db = database();
 		DialectProfile dialectProfile = dialectProfile();
@@ -281,8 +279,6 @@ abstract class AbstractPortableJdbcIntegrationTests {
 
 	@Test
 	public void testTemporalSubSecondPrecisionRoundTrip() {
-		Assumptions.assumeTrue(capabilityFlags().supportsTemporalRoundTrip());
-
 		Database db = database();
 		DialectProfile dialectProfile = dialectProfile();
 		String table = "pyranid_temporal_precision";

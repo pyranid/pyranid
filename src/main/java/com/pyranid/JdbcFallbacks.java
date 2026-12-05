@@ -50,6 +50,8 @@ final class JdbcFallbacks {
 
 	private static boolean hasTerminalEvidence(Throwable failure, boolean execution) {
 		requireNonNull(failure);
+		// Driver exception accessors can call application code before deciding whether another JDBC attempt is safe.
+		JdbcCallbackContext.beforeSqliteFailureDiagnostics();
 		int evidence = Thread.currentThread().isInterrupted() ? (execution ? INTERRUPTED : TERMINAL)
 				: ThrowableGraph.inspectRetainingFailures(failure, current -> {
 			if (current instanceof InterruptedException)

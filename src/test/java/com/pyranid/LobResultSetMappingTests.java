@@ -37,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class LobResultSetMappingTests {
 	public record TextRow(String value) {}
 	public record BinaryRow(byte[] value) {}
+	public record LocatorArray(List<Clob> value) {}
 	public record FanOut(@DatabaseColumn("value") String first, @DatabaseColumn("value") String second) {}
 	public record BinaryFanOut(@DatabaseColumn("value") byte[] first, @DatabaseColumn("value") byte[] second) {}
 	public record NestedBorrowedFanOut(@DatabaseColumn("value") List<byte[]> binary, @DatabaseColumn("value") List<Object> raw) {}
@@ -50,6 +51,38 @@ class LobResultSetMappingTests {
 		private byte[] value;
 		public byte[] getValue() { return this.value; }
 		public void setValue(byte[] value) { this.value = value; }
+	}
+
+	@Test
+	void arrayLocatorsAreRestrictedBeforeReachingRecordConstructorsAndProviders() {
+		JDBCDataSource source = new JDBCDataSource();
+		source.setUrl("jdbc:hsqldb:mem:lob_mapping");
+		source.setUser("sa");
+		AtomicInteger constructions = new AtomicInteger();
+		InstanceProvider provider = new InstanceProvider() {
+			@Override public <T extends Record> T provideRecord(StatementContext<T> context, Class<T> type, Object... arguments) {
+				if (type == LocatorArray.class) {
+					Clob value = assertInstanceOf(Clob.class, ((List<?>) arguments[0]).get(0));
+					assertFalse(value.getClass().getName().startsWith("org.hsqldb."));
+					constructions.incrementAndGet();
+				}
+				return InstanceProvider.super.provideRecord(context, type, arguments);
+			}
+		};
+		Database database = Database.with(source, DatabaseType.GENERIC).instanceProvider(provider).build();
+		String sql = "SELECT ARRAY[CAST('abc' AS CLOB)] AS value FROM (VALUES (0))";
+		database.transaction(() -> {
+			Clob recordValue = database.query(sql).fetchObject(LocatorArray.class).orElseThrow().value().get(0);
+			Object[] rawArray = (Object[]) database.query(sql).fetchObject(Query.mapRowType()).orElseThrow().get("value");
+			Clob mapValue = assertInstanceOf(Clob.class, rawArray[0]);
+			for (Clob value : List.of(recordValue, mapValue)) {
+				try {
+					assertFalse(value.getClass().getName().startsWith("org.hsqldb."));
+					assertEquals("abc", value.getSubString(1, 3));
+				} finally { value.free(); }
+			}
+		});
+		assertEquals(1, constructions.get());
 	}
 
 	@Test

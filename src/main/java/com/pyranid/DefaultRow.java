@@ -32,7 +32,9 @@ final class DefaultRow implements Row {
 	private @Nullable RowProjection<?> projection;
 	private @Nullable StatementContext<?> context;
 	private @Nullable ResultSet rows;
+	private JdbcCallbackContext.@Nullable Guard<ResultSet> cursorGuard;
 	private @Nullable StatementExecutor executor;
+	private @Nullable StatementExecution execution = JdbcCallbackContext.current();
 
 	DefaultRow(RowProjection<?> projection, StatementContext<?> context, ResultSet rows, StatementExecutor executor) {
 		this.projection = projection;
@@ -46,15 +48,21 @@ final class DefaultRow implements Row {
 		requireActive();
 		StatementContext<S> derived = requireNonNull(this.projection).contextFor(requireNonNull(this.context), requireNonNull(type));
 		StatementExecutor executor = requireNonNull(this.executor);
-		Optional<S> value = executor.resultSetMapperFor(derived).map(derived, requireNonNull(this.rows), type, executor.getInstanceProvider());
-		if (value == null) throw new DatabaseException("ResultSetMapper.map returned a null Optional");
-		return value;
+		StatementExecution execution = requireNonNull(this.execution);
+		// A nested query's callback on this thread can still access its enclosing Row.
+		try (var ignored = JdbcCallbackContext.current() == execution ? null : JdbcCallbackContext.activate(execution)) {
+			Optional<S> value = executor.mapResultSetWithMapper(derived, requireNonNull(this.rows), type);
+			if (value == null) throw new DatabaseException("ResultSetMapper.map returned a null Optional");
+			return value;
+		}
 	}
 
 	@Override
 	public @NonNull ResultSet resultSet() {
 		requireActive();
-		return requireNonNull(this.rows);
+		if (this.cursorGuard == null)
+			this.cursorGuard = requireNonNull(this.execution).guard(ResultSet.class, requireNonNull(this.rows));
+		return this.cursorGuard.jdbc();
 	}
 
 	@Override
@@ -64,11 +72,16 @@ final class DefaultRow implements Row {
 	}
 
 	void invalidate() {
+		if (this.cursorGuard != null) {
+			this.cursorGuard.close();
+			this.cursorGuard = null;
+		}
 		this.owner = null;
 		this.projection = null;
 		this.context = null;
 		this.rows = null;
 		this.executor = null;
+		this.execution = null;
 	}
 
 	private void requireActive() {

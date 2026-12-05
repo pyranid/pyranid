@@ -733,6 +733,8 @@ final class DuckDbDialect extends GenericDialect {
 		Throwable thrown = null;
 
 		try {
+			// Built-in mapping checked the outer list's elements and allowed nested lists, so check each one it reads here.
+			JdbcCallbackContext.checkArrayElements(sqlArray);
 			arrayValue = sqlArray.getArray();
 		} catch (SQLException e) {
 			thrown = e;

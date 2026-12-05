@@ -28,9 +28,11 @@ final class JdbcResources {
 
 	static void close(@Nullable Statement resource, @Nullable Throwable primary) throws SQLException {
 		if (resource == null) return;
+		if (primary != null) JdbcCallbackContext.beforeSqliteFailureDiagnostics();
 		try {
 			resource.close();
 		} catch (SQLException | RuntimeException | Error failure) {
+			JdbcCallbackContext.beforeSqliteFailureDiagnostics();
 			if (primary == null) throw failure;
 			if (primary != failure) primary.addSuppressed(failure);
 		}
@@ -38,9 +40,11 @@ final class JdbcResources {
 
 	static void close(@Nullable ResultSet resource, @Nullable Throwable primary) throws SQLException {
 		if (resource == null) return;
+		if (primary != null) JdbcCallbackContext.beforeSqliteFailureDiagnostics();
 		try {
 			resource.close();
 		} catch (SQLException | RuntimeException | Error failure) {
+			JdbcCallbackContext.beforeSqliteFailureDiagnostics();
 			if (primary == null) throw failure;
 			if (primary != failure) primary.addSuppressed(failure);
 		}

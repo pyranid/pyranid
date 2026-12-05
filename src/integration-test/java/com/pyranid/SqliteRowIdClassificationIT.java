@@ -7,7 +7,9 @@ package com.pyranid;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.sqlite.SQLiteCommitListener;
 import org.sqlite.SQLiteConfig;
+import org.sqlite.SQLiteConnection;
 import org.sqlite.SQLiteDataSource;
 import org.sqlite.SQLiteErrorCode;
 import org.sqlite.SQLiteException;
@@ -20,8 +22,12 @@ import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.Savepoint;
 import java.sql.SQLException;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -85,24 +91,89 @@ class SqliteRowIdClassificationIT {
 			Database database = database();
 			database.query("CREATE TABLE entries (value INTEGER UNIQUE ON CONFLICT ROLLBACK)").execute();
 			database.query("INSERT INTO entries VALUES (1)").execute();
+			AtomicReference<Throwable> cause = new AtomicReference<>();
 			var outcome = database.transactionWithOutcome(() -> {
 				database.query("INSERT INTO entries VALUES (2)").execute();
+				// This handled failure leaves the transaction usable and must not become the refusal's cause.
+				assertThrows(DatabaseException.class, () -> database.query("INSERT OR ABORT INTO entries VALUES (2)").execute());
 				if (raw) {
 					database.useRawConnection(connection -> {
 						try (var statement = connection.createStatement()) {
-							assertThrows(SQLException.class, () -> statement.executeUpdate("INSERT INTO entries VALUES (1)"));
-							assertThrows(DatabaseException.class, () -> statement.executeUpdate("INSERT INTO entries VALUES (5)"));
+							cause.set(assertThrows(SQLException.class, () -> statement.executeUpdate("INSERT INTO entries VALUES (1)")));
+							assertSame(cause.get(), assertThrows(DatabaseException.class,
+									() -> statement.executeUpdate("INSERT INTO entries VALUES (5)")).getCause());
 						}
-						return java.util.Optional.empty();
+						return Optional.empty();
 					});
 				} else {
-					assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (1)").execute());
+					cause.set(assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (1)").execute()));
 				}
-				assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (3)").execute());
+				DatabaseException refusal = assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (3)").execute());
+				assertEquals("SQLite rolled back the transaction before completion", refusal.getMessage());
+				assertSame(cause.get(), refusal.getCause());
 			});
-			assertTrue(outcome.getFailure().isPresent());
-			assertNotEquals(TransactionResult.COMMITTED, outcome.getResult());
+			DatabaseException completionFailure = assertInstanceOf(DatabaseException.class, outcome.getFailure().orElseThrow());
+			assertSame(cause.get(), completionFailure.getCause());
+			assertEquals(0, cause.get().getSuppressed().length);
+			assertEquals(0, completionFailure.getSuppressed().length);
+			assertEquals(TransactionResult.ROLLED_BACK, outcome.getResult());
 			assertEquals(List.of(1), database.query("SELECT value FROM entries ORDER BY value").fetchList(Integer.class));
+		}
+	}
+
+	@Test
+	void retryPolicyCanReplayAnObservedRollbackAndRetainsItsClassification() {
+		Database database = database();
+		database.query("CREATE TABLE entries (value INTEGER UNIQUE ON CONFLICT ROLLBACK)").execute();
+		List<TransactionResult> completions = new ArrayList<>();
+		RetryPolicy policy = RetryPolicy.ofMaxAttempts(2, RetryPolicy.Backoff.fixed(Duration.ZERO), DatabaseException::isUniqueConstraintViolation);
+		TransactionRetryResult<Void> result = database.transactionWithRetry(policy, () -> {
+			database.currentTransaction().orElseThrow().addPostTransactionOperation(completions::add);
+			// A finished callback on an earlier statement cannot use its borrowed handle after the later rollback.
+			database.useRawConnection(SQLiteConnection.class, connection -> Optional.of(connection.getAutoCommit()));
+			database.query("INSERT INTO entries VALUES (1)").execute();
+			if (completions.isEmpty())
+				assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (1)").execute());
+		});
+		assertEquals(2, result.getAttemptCount());
+		assertEquals(List.of(TransactionResult.ROLLED_BACK, TransactionResult.COMMITTED), completions);
+		assertEquals(List.of(1), database.query("SELECT value FROM entries").fetchList(Integer.class));
+	}
+
+	@Test
+	void workAutocommittedByUnguardedJdbcAfterRollbackMakesTheOutcomeUnsafeToReplay() {
+		Database database = database();
+		database.query("CREATE TABLE entries (value INTEGER UNIQUE ON CONFLICT ROLLBACK)").execute();
+		List<TransactionResult> completions = new ArrayList<>();
+		RetryPolicy policy = RetryPolicy.ofMaxAttempts(2, RetryPolicy.Backoff.fixed(Duration.ZERO), failure -> {
+			throw new AssertionError("An unguarded write committed; retry policy must not be consulted");
+		});
+		assertThrows(DatabaseException.class, () -> database.transactionWithRetry(policy, () -> {
+			database.currentTransaction().orElseThrow().addPostTransactionOperation(completions::add);
+			database.query("INSERT INTO entries VALUES (1)").execute();
+			database.useRawConnection(SQLiteConnection.class, connection -> {
+				writeAfterRollback(connection);
+				return Optional.empty();
+			});
+		}));
+		assertEquals(List.of(TransactionResult.IN_DOUBT), completions);
+		assertEquals(List.of(3), database.query("SELECT value FROM entries").fetchList(Integer.class));
+	}
+
+	private static void writeAfterRollback(Connection connection) throws SQLException {
+		// Xerial dispatches commit hooks to application listeners too. Throwing from one can interrupt notification
+		// of other listeners even though SQLite persists the write. The outcome must be safe in either listener order.
+		SQLiteCommitListener throwingListener = new SQLiteCommitListener() {
+			@Override public void onCommit() { throw new IllegalStateException("commit observer failed"); }
+			@Override public void onRollback() {}
+		};
+		SQLiteConnection nativeConnection = connection.unwrap(SQLiteConnection.class);
+		nativeConnection.addCommitListener(throwingListener);
+		try (var statement = connection.createStatement()) {
+			assertThrows(SQLException.class, () -> statement.executeUpdate("INSERT INTO entries VALUES (1)"));
+			assertThrows(IllegalStateException.class, () -> statement.executeUpdate("INSERT INTO entries VALUES (3)"));
+		} finally {
+			nativeConnection.removeCommitListener(throwingListener);
 		}
 	}
 
@@ -117,6 +188,7 @@ class SqliteRowIdClassificationIT {
 				Query query = database.query(sql).customize((context, prepared) -> {
 					try (var other = prepared.getConnection().createStatement()) {
 						assertThrows(SQLException.class, () -> other.execute("INSERT INTO entries VALUES (1)"));
+						assertThrows(DatabaseException.class, () -> other.execute("INSERT INTO entries VALUES (4)"));
 					}
 				});
 				assertThrows(DatabaseException.class, () -> {
@@ -128,6 +200,7 @@ class SqliteRowIdClassificationIT {
 				});
 			});
 			assertTrue(outcome.getFailure().isPresent());
+			assertEquals(TransactionResult.ROLLED_BACK, outcome.getResult());
 			assertEquals(List.of(1), database.query("SELECT value FROM entries ORDER BY value").fetchList(Integer.class));
 		}
 	}
@@ -141,8 +214,10 @@ class SqliteRowIdClassificationIT {
 			database.query("INSERT INTO entries VALUES (2)").execute();
 			Transaction tx = database.currentTransaction().orElseThrow();
 			Savepoint savepoint = tx.createSavepoint();
-			assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (1)").execute());
-			assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (3)").execute());
+			DatabaseException cause = assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (1)").execute());
+			DatabaseException refusal = assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (3)").execute());
+			assertEquals("Cannot verify SQLite transaction continuity after a JDBC failure", refusal.getMessage());
+			assertSame(cause, refusal.getCause());
 			tx.rollback(savepoint);
 			tx.releaseSavepoint(savepoint);
 			database.query("INSERT INTO entries VALUES (4)").execute();
@@ -153,7 +228,7 @@ class SqliteRowIdClassificationIT {
 			assertThrows(DatabaseException.class, () -> database.query("INSERT OR ROLLBACK INTO entries VALUES (1)").execute());
 			assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (5)").execute());
 		});
-		assertNotEquals(TransactionResult.COMMITTED, outcome.getResult());
+		assertEquals(TransactionResult.IN_DOUBT, outcome.getResult());
 		assertEquals(List.of(1, 2, 4), database.query("SELECT value FROM entries ORDER BY value").fetchList(Integer.class));
 	}
 

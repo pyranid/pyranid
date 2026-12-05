@@ -66,6 +66,7 @@ final class StatementExecutor {
 		this.statementLogger = statementLogger;
 		this.metricsCollectorDispatcher = metricsCollectorDispatcher;
 	}
+
 	InstanceProvider getInstanceProvider() { return this.instanceProvider; }
 	ResultSetMapper getResultSetMapper() { return this.resultSetMapper; }
 	PreparedStatementBinder getPreparedStatementBinder() { return this.preparedStatementBinder; }
@@ -131,6 +132,7 @@ final class StatementExecutor {
 		performDatabaseOperation(statementContext, parametersAsList, preparedStatementCustomizer, (PreparedStatement preparedStatement, DatabaseOperationTiming timing) -> {
 			long startTime = nanoTime();
 
+			StatementExecution lease = requireNonNull(JdbcCallbackContext.current());
 			ResultSet resultSet = preparedStatement.executeQuery();
 			Throwable resultSetFailure = null;
 			try {
@@ -141,7 +143,7 @@ final class StatementExecutor {
 				Optional<T> result = Optional.empty();
 				long rowsReturned = 0L;
 
-				if (resultSet.next()) {
+				if (lease.nextResultSetRow(resultSet)) {
 					rowsReturned = 1L;
 					try {
 						T value = mapResultSetRow(statementContext, resultSet).orElse(null);
@@ -151,7 +153,7 @@ final class StatementExecutor {
 								statementContext.rowMappingFailureMessage(), e);
 					}
 
-					if (resultSet.next())
+					if (lease.nextResultSetRow(resultSet))
 						throw databaseExceptionWithStatementContext(statementContext,
 								"Expected 1 row in resultset but got more than 1 instead",
 								new IllegalStateException("Expected 1 row in resultset but got more than 1 instead"));
@@ -232,6 +234,7 @@ final class StatementExecutor {
 		performDatabaseOperation(statementContext, parametersAsList, preparedStatementCustomizer, (PreparedStatement preparedStatement, DatabaseOperationTiming timing) -> {
 			long startTime = nanoTime();
 
+			StatementExecution lease = requireNonNull(JdbcCallbackContext.current());
 			ResultSet resultSet = preparedStatement.executeQuery();
 			Throwable resultSetFailure = null;
 			try {
@@ -239,7 +242,7 @@ final class StatementExecutor {
 				Duration executionDuration = Duration.ofNanos(nanoTime() - startTime);
 				startTime = nanoTime();
 
-				while (resultSet.next()) {
+				while (lease.nextResultSetRow(resultSet)) {
 					try {
 						T listElement = mapResultSetRow(statementContext, resultSet).orElse(null);
 						list.add(listElement);
@@ -398,6 +401,7 @@ final class StatementExecutor {
 				throw recorded;
 			}
 			if (recorded != null) JdbcCallbackContext.recordFailure(recorded);
+			JdbcCallbackContext.checkSqliteFallback(e);
 			setExecuteLargeUpdateSupported(DatabaseOperationSupportStatus.NO);
 			return (long) preparedStatement.executeUpdate();
 		}
@@ -427,6 +431,8 @@ final class StatementExecutor {
 			long startTime = nanoTime();
 			Long rowsAffected = executeUpdate(preparedStatement, statementContext);
 
+			StatementExecution lease = requireNonNull(JdbcCallbackContext.current());
+			lease.checkSqliteTransaction();
 			ResultSet resultSet = preparedStatement.getGeneratedKeys();
 			Throwable resultSetFailure = null;
 			try {
@@ -437,7 +443,7 @@ final class StatementExecutor {
 				Optional<T> result = Optional.empty();
 				long rowsReturned = 0L;
 
-				if (resultSet.next()) {
+				if (lease.nextResultSetRow(resultSet)) {
 					rowsReturned = 1L;
 					try {
 						T value = mapResultSetRow(statementContext, resultSet).orElse(null);
@@ -447,7 +453,7 @@ final class StatementExecutor {
 								format("Unable to map JDBC generated-key row to %s", statementContext.getResultSetRowType().get()), e);
 					}
 
-					if (resultSet.next())
+					if (lease.nextResultSetRow(resultSet))
 						throw databaseExceptionWithStatementContext(statementContext,
 								"Expected 1 generated-key row but got more than 1 instead",
 								new IllegalStateException("Expected 1 generated-key row but got more than 1 instead"));
@@ -494,6 +500,8 @@ final class StatementExecutor {
 			long startTime = nanoTime();
 			Long rowsAffected = executeUpdate(preparedStatement, statementContext);
 
+			StatementExecution lease = requireNonNull(JdbcCallbackContext.current());
+			lease.checkSqliteTransaction();
 			ResultSet resultSet = preparedStatement.getGeneratedKeys();
 			Throwable resultSetFailure = null;
 			try {
@@ -501,7 +509,7 @@ final class StatementExecutor {
 				Duration executionDuration = Duration.ofNanos(nanoTime() - startTime);
 				startTime = nanoTime();
 
-				while (resultSet.next()) {
+				while (lease.nextResultSetRow(resultSet)) {
 					try {
 						T listElement = mapResultSetRow(statementContext, resultSet).orElse(null);
 						list.add(listElement);
@@ -868,6 +876,7 @@ final class StatementExecutor {
 		} catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError e) {
 			if (JdbcFallbacks.isTerminal(e))
 				throw e;
+			JdbcCallbackContext.checkSqliteFallback(e);
 			// An explicitly unsupported reset falls back to deferred release. Do not extend this catch to all
 			// SQLExceptions: a reset can report cancellation or a rolled-back transaction, and continuing would
 			// hide the failure and could commit only the chunks that follow it.
@@ -931,6 +940,7 @@ final class StatementExecutor {
 				throw recorded;
 			}
 			if (recorded != null) JdbcCallbackContext.recordFailure(recorded);
+			JdbcCallbackContext.checkSqliteFallback(e);
 			setExecuteLargeBatchSupported(DatabaseOperationSupportStatus.NO);
 			int[] resultArray = preparedStatement.executeBatch();
 			return Arrays.stream(resultArray).asLongStream().boxed().collect(Collectors.toList());
@@ -991,8 +1001,9 @@ final class StatementExecutor {
 	private void prepareParameterSqlTypes(StatementContext<?> statementContext,
 			DefaultPreparedStatementBinder.ParameterSqlTypeResolver resolver, List<? extends List<Object>> parameterGroups) {
 		try {
-			if (preparedStatementBinderFor(statementContext) instanceof DefaultPreparedStatementBinder binder) {
-				binder.registerParameterSqlTypeDemands(statementContext, resolver, parameterGroups);
+			PreparedStatementBinder binder = preparedStatementBinderFor(statementContext);
+			if (binder.getClass() == DefaultPreparedStatementBinder.class) {
+				((DefaultPreparedStatementBinder) binder).registerParameterSqlTypeDemands(statementContext, resolver, parameterGroups);
 				// Resolve trusted plans before any set* call. pgjdbc can otherwise describe a preceding
 				// group's input OIDs (e.g. VARCHAR), rather than the SQL target needed for temporal coercion.
 				// Opaque/custom plans stay ordered and lazy; no savepoint ever spans their application code.
@@ -1019,12 +1030,13 @@ final class StatementExecutor {
 				Integer parameterIndex = i + 1;
 
 				if (parameter != null) {
-					if (preparedStatementBinder instanceof DefaultPreparedStatementBinder defaultPreparedStatementBinder) {
-						defaultPreparedStatementBinder.bindParameter(statementContext, preparedStatement, parameterIndex, parameter,
+					if (preparedStatementBinder.getClass() == DefaultPreparedStatementBinder.class) {
+						((DefaultPreparedStatementBinder) preparedStatementBinder).bindParameter(statementContext, preparedStatement, parameterIndex, parameter,
 								parameterSqlTypeResolver);
 					} else {
-						JdbcCallbackContext.requireValidation();
-						preparedStatementBinder.bindParameter(statementContext, preparedStatement, parameterIndex, parameter);
+						try (var callback = JdbcCallbackContext.guard(PreparedStatement.class, preparedStatement)) {
+							preparedStatementBinder.bindParameter(statementContext, callback.jdbc(), parameterIndex, parameter);
+						}
 					}
 				} else {
 					Integer sqlType = parameterSqlTypeResolver.determineNullParameterSqlType(parameterIndex)
@@ -1128,6 +1140,7 @@ final class StatementExecutor {
 					statementFailure = failure;
 					throw failure;
 				} finally {
+					lease.finishCancellation();
 					JdbcResources.close(preparedStatement, statementFailure);
 				}
 			} finally {
@@ -1136,18 +1149,18 @@ final class StatementExecutor {
 					preparationDuration = Duration.ofNanos(nanoTime() - startTime);
 			}
 		} catch (DatabaseException e) {
-			DatabaseException wrapped = databaseExceptionWithStatementContext(statementContext, e);
+			DatabaseException wrapped = lease.statementFailure(e);
 			exception = wrapped;
 			thrown = wrapped;
 			lease.recordFailure(wrapped);
 			throw wrapped;
 		} catch (Error e) {
-			exception = databaseExceptionWithStatementContext(statementContext, e);
+			exception = lease.statementFailure(e);
 			thrown = e;
 			lease.recordFailure(e);
 			throw e;
 		} catch (Exception e) {
-			DatabaseException wrapped = databaseExceptionWithStatementContext(statementContext, e);
+			DatabaseException wrapped = lease.statementFailure(e);
 			// Store the wrapped (scrubbed) form in the StatementLog, consistent with the DatabaseException
 			// and Error paths - the raw driver exception remains available via the wrapped cause
 			exception = wrapped;
@@ -1214,9 +1227,16 @@ final class StatementExecutor {
 				throw databaseExceptionWithStatementContext(context, failure);
 			}
 		}
+		return mapResultSetWithMapper(context, resultSet, context.getResultSetRowType().orElseThrow());
+	}
+
+	<T> Optional<T> mapResultSetWithMapper(StatementContext<T> context, ResultSet resultSet, Class<T> type) throws SQLException {
 		ResultSetMapper mapper = resultSetMapperFor(context);
-		if (!(mapper instanceof DefaultResultSetMapper)) JdbcCallbackContext.requireValidation();
-		return mapper.map(context, resultSet, context.getResultSetRowType().orElseThrow(), getInstanceProvider());
+		if (mapper.getClass() == DefaultResultSetMapper.class)
+			return mapper.map(context, resultSet, type, getInstanceProvider());
+		try (var callback = JdbcCallbackContext.guard(ResultSet.class, resultSet)) {
+			return mapper.map(context, callback.jdbc(), type, getInstanceProvider());
+		}
 	}
 
 	/**

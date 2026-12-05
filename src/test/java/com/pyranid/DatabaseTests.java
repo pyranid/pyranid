@@ -100,12 +100,7 @@ public class DatabaseTests {
 																		 ZonedDateTime zonedDateTime) {}
 
 	private interface ConnectionSubtype extends Connection {}
-	private interface VendorConnectionAccess {
-		String vendorName();
-		Connection physicalConnection();
-		VendorConnectionAccess self();
-		void close();
-	}
+	private interface VendorConnectionAccess { Connection physicalConnection(); }
 
 	public static class AdditiveAliasBean {
 		private @DatabaseColumn("legacy_value") String currentValue;
@@ -3915,13 +3910,11 @@ public class DatabaseTests {
 	@Test
 	public void testUseRawConnectionVendorInterfaceCannotExposePhysicalConnection() {
 		AtomicInteger physicalCloseCalls = new AtomicInteger();
-		AtomicReference<VendorConnectionAccess> retainedVendorConnection = new AtomicReference<>();
 		Connection physicalConnection = (Connection) Proxy.newProxyInstance(
 				getClass().getClassLoader(),
 				new Class<?>[]{Connection.class, VendorConnectionAccess.class},
 				(proxy, method, args) -> switch (method.getName()) {
-					case "vendorName" -> "test-driver";
-					case "physicalConnection", "self" -> proxy;
+					case "physicalConnection" -> proxy;
 					case "close" -> {
 						physicalCloseCalls.incrementAndGet();
 						yield null;
@@ -3932,20 +3925,12 @@ public class DatabaseTests {
 		Database db = Database.with(dataSourceForConnection(physicalConnection), DatabaseType.GENERIC).build();
 
 		db.useRawConnection(connection -> {
-			Assertions.assertTrue(connection.isWrapperFor(VendorConnectionAccess.class));
-			VendorConnectionAccess vendorConnection = connection.unwrap(VendorConnectionAccess.class);
-			retainedVendorConnection.set(vendorConnection);
-
-			Assertions.assertFalse(vendorConnection instanceof Connection);
-			Assertions.assertEquals("test-driver", vendorConnection.vendorName());
-			Assertions.assertSame(vendorConnection, vendorConnection.self());
-			Assertions.assertSame(connection, vendorConnection.physicalConnection());
-			Assertions.assertThrows(IllegalStateException.class, vendorConnection::close);
+			Assertions.assertFalse(connection.isWrapperFor(VendorConnectionAccess.class));
+			Assertions.assertThrows(SQLException.class, () -> connection.unwrap(VendorConnectionAccess.class));
 			return Optional.empty();
 		});
 
 		Assertions.assertEquals(1, physicalCloseCalls.get(), "Only Pyranid cleanup should close the physical connection");
-		Assertions.assertThrows(IllegalStateException.class, () -> retainedVendorConnection.get().vendorName());
 	}
 
 	@Test

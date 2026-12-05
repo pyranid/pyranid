@@ -60,8 +60,10 @@ class RowProjectionTests {
 		assertEquals(Optional.empty(), db.query("SELECT n FROM (VALUES (1)) AS t(n) WHERE n=0")
 				.fetchObject(row -> { throw new AssertionError("no physical row"); }));
 		assertThrows(DatabaseException.class, () -> db.query(sql).fetchObject(row -> Optional.empty()));
-		DatabaseException invalid = assertThrows(DatabaseException.class, () -> db.query("VALUES (1)").fetchObject(row -> null));
-		assertTrue(invalid.getMessage().contains("null Optional"));
+		DatabaseException invalid = assertThrows(DatabaseException.class,
+				() -> db.query("VALUES (1)").id("plain-projection").fetchObject(row -> null));
+		assertTrue(invalid.getMessage().contains("RowMapper.map returned a null Optional"));
+		assertTrue(invalid.getMessage().contains("statementId=plain-projection, sql=VALUES (1)"));
 	}
 
 	@Test
@@ -152,6 +154,12 @@ class RowProjectionTests {
 				query::fetchObject, query::fetchList, query::executeForObject, query::executeForList,
 				mapper -> query.fetchStream(mapper, stream -> stream.toList()));
 		for (Consumer<RowMapper<String>> terminal : terminals) {
+			DatabaseException missing = assertThrows(DatabaseException.class, () -> terminal.accept(row -> null));
+			assertTrue(missing.getMessage().contains("RowMapper.map returned a null Optional"));
+			assertTrue(missing.getMessage().contains("statementId=projection-check, sql="));
+			assertFalse(missing.getMessage().contains("private-input"));
+			assertInstanceOf(NullPointerException.class, missing.getCause());
+
 			var original = new IllegalArgumentException("invalid private-input");
 			DatabaseException failure = assertThrows(DatabaseException.class,
 					() -> terminal.accept(row -> { throw original; }));

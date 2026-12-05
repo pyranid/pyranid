@@ -21,7 +21,14 @@ final class ParameterBindingContext {
 	static @Nullable ParameterSqlTypeResolver current(
 			StatementContext<?> context, PreparedStatement statement) {
 		Binding binding = CURRENT.get();
-		return binding != null && binding.context == context && binding.statement == statement ? binding.resolver : null;
+		if (binding == null || binding.context != context) return null;
+		return binding.statement == statement || binding.statement == JdbcCallbackContext.delegate(PreparedStatement.class, statement)
+				? binding.resolver : null;
+	}
+
+	static boolean ownsDriverStatement(PreparedStatement statement) {
+		Binding binding = CURRENT.get();
+		return binding != null && binding.statement == statement && JdbcCallbackContext.current() != null;
 	}
 
 	static Scope activate(StatementContext<?> context, PreparedStatement statement,

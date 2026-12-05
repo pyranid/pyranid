@@ -103,6 +103,7 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 																@NonNull PreparedStatement preparedStatement,
 																@NonNull Integer parameterIndex,
 																@NonNull Object parameter) throws SQLException {
+		preparedStatement = JdbcCallbackContext.delegate(PreparedStatement.class, preparedStatement);
 		ParameterSqlTypeResolver resolver = ParameterBindingContext.current(statementContext, preparedStatement);
 		bindParameter(statementContext, preparedStatement, parameterIndex, parameter,
 				resolver == null ? new ParameterSqlTypeResolver(statementContext, preparedStatement) : resolver);
@@ -311,7 +312,7 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 						createdArrays.add(array);
 					} else {
 						array = createSqlArray(statementContext, preparedStatement.getConnection(),
-								sqlArrayParameter, createdArrays, 0);
+								sqlArrayParameter, createdArrays, 0, ParameterBindingContext.ownsDriverStatement(preparedStatement));
 					}
 					preparedStatement.setArray(parameterIndex, array);
 					registerSqlArrayCleanupOperations(statementContext, createdArrays);
@@ -340,7 +341,7 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 				List<Array> createdArrays = new ArrayList<>();
 				try {
 					Struct struct = createSqlStruct(statementContext, preparedStatement.getConnection(),
-							sqlStructParameter, createdArrays, 0);
+							sqlStructParameter, createdArrays, 0, ParameterBindingContext.ownsDriverStatement(preparedStatement));
 					preparedStatement.setObject(parameterIndex, struct);
 					registerSqlArrayCleanupOperations(statementContext, createdArrays);
 				} catch (SQLException | RuntimeException | Error e) {
@@ -389,8 +390,9 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			return;
 		}
 
-		// Everything else
-		preparedStatement.setObject(parameterIndex, normalizedParameter);
+		// Only a statement acquired by this execution may receive the underlying driver value.
+		preparedStatement.setObject(parameterIndex, ParameterBindingContext.ownsDriverStatement(preparedStatement)
+				? GuardedJdbcValue.bindingArgument(normalizedParameter) : normalizedParameter);
 	}
 
 	private boolean shouldBindAsTimestampWithoutTimeZone(@NonNull StatementContext<?> statementContext,
@@ -424,7 +426,7 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 																					@NonNull Connection connection,
 																					@NonNull SqlArrayParameter<?> sqlArrayParameter,
 																					@NonNull List<Array> createdArrays,
-																					int nestingDepth) throws SQLException {
+																					int nestingDepth, boolean driverStatement) throws SQLException {
 		requireNonNull(statementContext);
 		requireNonNull(connection);
 		requireNonNull(sqlArrayParameter);
@@ -443,10 +445,10 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			Object element = SecureParameterSupport.unwrapSecureAndOptionalParameter(elements[i]);
 			if (element instanceof SqlStructParameter nestedSqlStructParameter) {
 				normalizedElements[i] = createSqlStruct(statementContext, connection,
-						nestedSqlStructParameter, createdArrays, nestingDepth + 1);
+						nestedSqlStructParameter, createdArrays, nestingDepth + 1, driverStatement);
 			} else if (element instanceof SqlArrayParameter<?> nestedSqlArrayParameter) {
 				normalizedElements[i] = createSqlArray(statementContext, connection,
-						nestedSqlArrayParameter, createdArrays, nestingDepth + 1);
+						nestedSqlArrayParameter, createdArrays, nestingDepth + 1, driverStatement);
 			} else if (element != null) {
 				if (element instanceof SqlInterval)
 					throw new DatabaseException("SqlInterval SQL ARRAY elements require a whole-container CustomParameterBinder.");
@@ -456,7 +458,8 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			}
 		}
 
-		Array array = connection.createArrayOf(sqlArrayParameter.getBaseTypeName(), normalizedElements);
+		Array array = connection.createArrayOf(sqlArrayParameter.getBaseTypeName(),
+				driverStatement ? (Object[]) GuardedJdbcValue.bindingArgument(normalizedElements) : normalizedElements);
 		createdArrays.add(array);
 		return array;
 	}
@@ -466,7 +469,7 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 																					 @NonNull Connection connection,
 																					 @NonNull SqlStructParameter sqlStructParameter,
 																					 @NonNull List<Array> createdArrays,
-																					 int nestingDepth) throws SQLException {
+																					 int nestingDepth, boolean driverStatement) throws SQLException {
 		requireNonNull(statementContext);
 		requireNonNull(connection);
 		requireNonNull(sqlStructParameter);
@@ -485,10 +488,10 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			Object attribute = SecureParameterSupport.unwrapSecureAndOptionalParameter(attributes[i]);
 			if (attribute instanceof SqlStructParameter nestedSqlStructParameter) {
 				normalizedAttributes[i] = createSqlStruct(statementContext, connection,
-						nestedSqlStructParameter, createdArrays, nestingDepth + 1);
+						nestedSqlStructParameter, createdArrays, nestingDepth + 1, driverStatement);
 			} else if (attribute instanceof SqlArrayParameter<?> nestedSqlArrayParameter) {
 				normalizedAttributes[i] = createSqlArray(statementContext, connection,
-						nestedSqlArrayParameter, createdArrays, nestingDepth + 1);
+						nestedSqlArrayParameter, createdArrays, nestingDepth + 1, driverStatement);
 			} else if (attribute != null) {
 				if (attribute instanceof SqlInterval)
 					throw new DatabaseException("SqlInterval SQL STRUCT attributes require a whole-container CustomParameterBinder.");
@@ -498,7 +501,8 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			}
 		}
 
-		return connection.createStruct(sqlStructParameter.getTypeName(), normalizedAttributes);
+		return connection.createStruct(sqlStructParameter.getTypeName(),
+				driverStatement ? (Object[]) GuardedJdbcValue.bindingArgument(normalizedAttributes) : normalizedAttributes);
 	}
 
 	private void ensureSqlContainerNestingDepth(int nestingDepth) {
@@ -1294,11 +1298,10 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			return false;
 
 		for (CustomParameterBinder customParameterBinder : candidates) {
-			JdbcCallbackContext.requireValidation();
-			BindingResult bindingResult = requireNonNull(customParameterBinder.bind(statementContext, preparedStatement, parameterIndex, parameter));
-
-			if (bindingResult instanceof BindingResult.Handled)
-				return true;
+			try (var callback = JdbcCallbackContext.guard(PreparedStatement.class, preparedStatement)) {
+				if (requireNonNull(customParameterBinder.bind(statementContext, callback.jdbc(), parameterIndex, parameter))
+						instanceof BindingResult.Handled) return true;
+			}
 		}
 
 		return false;
@@ -1324,12 +1327,10 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			return false;
 
 		for (CustomParameterBinder customParameterBinder : candidates) {
-			JdbcCallbackContext.requireValidation();
-			BindingResult bindingResult = requireNonNull(
-					customParameterBinder.bindNull(statementContext, preparedStatement, parameterIndex, targetType, sqlType));
-
-			if (bindingResult instanceof BindingResult.Handled)
-				return true;
+			try (var callback = JdbcCallbackContext.guard(PreparedStatement.class, preparedStatement)) {
+				if (requireNonNull(customParameterBinder.bindNull(statementContext, callback.jdbc(), parameterIndex, targetType, sqlType))
+						instanceof BindingResult.Handled) return true;
+			}
 		}
 
 		return false;

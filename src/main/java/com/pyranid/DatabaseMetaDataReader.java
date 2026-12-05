@@ -32,7 +32,7 @@ public interface DatabaseMetaDataReader {
 	/**
 	 * Examines a JDBC {@link DatabaseMetaData}, which provides comprehensive vendor-specific information about this database as a whole.
 	 *
-	 * @param databaseMetaData JBDC metadata for this database
+	 * @param databaseMetaData guarded JDBC metadata, valid for the duration of this callback and on its thread
 	 * @throws SQLException if an error occurs while examining metadata
 	 */
 	void read(@NonNull DatabaseMetaData databaseMetaData) throws SQLException;

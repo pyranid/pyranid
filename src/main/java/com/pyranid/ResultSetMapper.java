@@ -61,6 +61,13 @@ import static java.util.Objects.requireNonNull;
  *   }
  * };}</pre>
  *
+ * During a Pyranid query, a custom mapper receives a guarded cursor for the duration of the callback.
+ * The cursor and JDBC objects obtained from it work only on the mapping thread.
+ * Read nested cursors within a row callback and return their data. Built-in mapping rejects live cursor results.
+ * If the connection's type map maps a name to a {@code SQLData} class or an Oracle factory, the guarded cursor refuses
+ * {@code getObject} and {@code getArray} reads that map might convert, and built-in mapping refuses any result that
+ * contains such a column; see {@link RawConnectionOperation}.
+ *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 1.0.0
  */
@@ -258,7 +265,9 @@ public interface ResultSetMapper {
 		 * Disabled by default. BLOBs become {@code byte[]}; CLOBs, NCLOBs and SQLXML become
 		 * {@link String}. Existing byte/character materialization limits apply, including nested
 		 * Java arrays, collections and maps. Containers are copied without mutating driver values.
-		 * Explicit JDBC-handle targets and handled custom mapper results retain their ownership contract.
+		 * Explicit JDBC locator targets expose standard value operations subject to the driver's resource lifetime.
+		 * Custom mappers receive callback-scoped JDBC views that work only on the mapping thread. Read a cursor-valued
+		 * column inside a {@link RowMapper}.
 		 *
 		 * @param detachLobValues whether native result values should detach LOBs
 		 * @return this builder

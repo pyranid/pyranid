@@ -896,7 +896,14 @@ public interface MetricsCollector {
 		/**
 		 * Applying the requested read-only setting failed.
 		 */
-		SET_READ_ONLY
+		SET_READ_ONLY,
+
+		/**
+		 * Preparing or installing the SQLite rollback listener on the acquired connection failed.
+		 *
+		 * @since 4.10.0
+		 */
+		INSTALL_SQLITE_ROLLBACK_LISTENER
 	}
 
 	/**

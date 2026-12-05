@@ -289,7 +289,8 @@ public final class Database {
 	 * <p>
 	 * On PostgreSQL and DuckDB, pre-commit validation can refuse commit after a normal callback return if the
 	 * transaction is aborted or a required check cannot establish usability. The refusal is retained in the outcome's
-	 * failure. Acknowledged rollback reports {@link TransactionResult#ROLLED_BACK}; failed rollback after application
+	 * failure. Acknowledged rollback reports {@link TransactionResult#ROLLED_BACK}, as does an observed full SQLite
+	 * rollback when Pyranid can establish that no application work committed. An uncertain outcome after application
 	 * work could have executed reports {@link TransactionResult#IN_DOUBT}. A final {@link Error} still escapes.
 	 *
 	 * @param operation the transactional operation
@@ -308,7 +309,8 @@ public final class Database {
 	 * <p>
 	 * On PostgreSQL and DuckDB, pre-commit validation can refuse commit after a normal callback return if the
 	 * transaction is aborted or a required check cannot establish usability. The refusal is retained in the outcome's
-	 * failure. Acknowledged rollback reports {@link TransactionResult#ROLLED_BACK}; failed rollback after application
+	 * failure. Acknowledged rollback reports {@link TransactionResult#ROLLED_BACK}, as does an observed full SQLite
+	 * rollback when Pyranid can establish that no application work committed. An uncertain outcome after application
 	 * work could have executed reports {@link TransactionResult#IN_DOUBT}. A final {@link Error} still escapes.
 	 *
 	 * @param options transaction options
@@ -334,7 +336,8 @@ public final class Database {
 	 * <p>
 	 * On PostgreSQL and DuckDB, pre-commit validation can refuse commit after a normal callback return if the
 	 * transaction is aborted or a required check cannot establish usability. The refusal is retained in the outcome's
-	 * failure. Acknowledged rollback reports {@link TransactionResult#ROLLED_BACK}; failed rollback after application
+	 * failure. Acknowledged rollback reports {@link TransactionResult#ROLLED_BACK}, as does an observed full SQLite
+	 * rollback when Pyranid can establish that no application work committed. An uncertain outcome after application
 	 * work could have executed reports {@link TransactionResult#IN_DOUBT}. A final {@link Error} still escapes.
 	 *
 	 * @param operation the transactional operation
@@ -369,7 +372,8 @@ public final class Database {
 	 * <p>
 	 * On PostgreSQL and DuckDB, pre-commit validation can refuse commit after a normal callback return if the
 	 * transaction is aborted or a required check cannot establish usability. The refusal is retained in the outcome's
-	 * failure. Acknowledged rollback reports {@link TransactionResult#ROLLED_BACK}; failed rollback after application
+	 * failure. Acknowledged rollback reports {@link TransactionResult#ROLLED_BACK}, as does an observed full SQLite
+	 * rollback when Pyranid can establish that no application work committed. An uncertain outcome after application
 	 * work could have executed reports {@link TransactionResult#IN_DOUBT}. A final {@link Error} still escapes.
 	 *
 	 * @param options transaction options
@@ -391,7 +395,8 @@ public final class Database {
 	 * unless they are safe to repeat.
 	 * <p>
 	 * For a {@link DatabaseException}, Pyranid consults the retry policy only when replay is known to be safe. Body
-	 * failures require acknowledged rollback and no retained committed, in-doubt or cancellation evidence. A failure before
+	 * failures require a proven rollback and no retained committed, in-doubt or cancellation evidence. This includes
+	 * a full SQLite rollback when the native listener establishes that no application work committed. A failure before
 	 * a physical transaction becomes available to application work can also be eligible even if best-effort rollback of that
 	 * discarded begin candidate fails. The retry policy still decides whether an eligible failure should be retried.
 	 * <p>
@@ -445,7 +450,8 @@ public final class Database {
 	 * unless they are safe to repeat.
 	 * <p>
 	 * For a {@link DatabaseException}, Pyranid consults the retry policy only when replay is known to be safe. Body
-	 * failures require acknowledged rollback and no retained committed, in-doubt or cancellation evidence. A failure before
+	 * failures require a proven rollback and no retained committed, in-doubt or cancellation evidence. This includes
+	 * a full SQLite rollback when the native listener establishes that no application work committed. A failure before
 	 * a physical transaction becomes available to application work can also be eligible even if best-effort rollback of that
 	 * discarded begin candidate fails. The retry policy still decides whether an eligible failure should be retried.
 	 * <p>
@@ -502,7 +508,8 @@ public final class Database {
 	 * unless they are safe to repeat.
 	 * <p>
 	 * For a {@link DatabaseException}, Pyranid consults the retry policy only when replay is known to be safe. Body
-	 * failures require acknowledged rollback and no retained committed, in-doubt or cancellation evidence. A failure before
+	 * failures require a proven rollback and no retained committed, in-doubt or cancellation evidence. This includes
+	 * a full SQLite rollback when the native listener establishes that no application work committed. A failure before
 	 * a physical transaction becomes available to application work can also be eligible even if best-effort rollback of that
 	 * discarded begin candidate fails. The retry policy still decides whether an eligible failure should be retried.
 	 * <p>
@@ -555,7 +562,8 @@ public final class Database {
 	 * unless they are safe to repeat.
 	 * <p>
 	 * For a {@link DatabaseException}, Pyranid consults the retry policy only when replay is known to be safe. Body
-	 * failures require acknowledged rollback and no retained committed, in-doubt or cancellation evidence. A failure before
+	 * failures require a proven rollback and no retained committed, in-doubt or cancellation evidence. This includes
+	 * a full SQLite rollback when the native listener establishes that no application work committed. A failure before
 	 * a physical transaction becomes available to application work can also be eligible even if best-effort rollback of that
 	 * discarded begin candidate fails. The retry policy still decides whether an eligible failure should be retried.
 	 * <p>
@@ -620,38 +628,36 @@ public final class Database {
 	}
 
 	@NonNull
-	static DatabaseException databaseExceptionWithStatementContext(@NonNull StatementContext<?> statementContext,
-																															@NonNull Throwable cause) {
-		requireNonNull(statementContext);
-		requireNonNull(cause);
-
-		if (cause instanceof DatabaseException databaseException && databaseException.areStatementDiagnosticsApplied())
-			return databaseException;
-
-		String message = DatabaseException.messageSafely(cause, "Database operation failed");
-
-		if (cause instanceof DatabaseException databaseException) {
-			SecureParameterSupport.DiagnosticScrub diagnosticScrub = diagnosticScrubForStatementContext(statementContext);
-
-			if (diagnosticScrub.redactor() == null && diagnosticScrub.needleRenderingFailureDescriptions().isEmpty())
-				return databaseException;
-
-			return databaseExceptionWithStatementContext(statementContext, message, cause, diagnosticScrub);
-		}
-
-		return databaseExceptionWithStatementContext(statementContext, message, cause);
+	static DatabaseException databaseExceptionWithStatementContext(@NonNull StatementContext<?> context, @NonNull Throwable cause) {
+		return databaseExceptionWithStatementContext(JdbcCallbackContext.current(), context, null, cause);
 	}
 
 	@NonNull
-	static DatabaseException databaseExceptionWithStatementContext(@NonNull StatementContext<?> statementContext,
-																																				@NonNull String message,
-																																				@NonNull Throwable cause) {
-		requireNonNull(statementContext);
-		requireNonNull(message);
-		requireNonNull(cause);
+	static DatabaseException databaseExceptionWithStatementContext(@NonNull StatementContext<?> context,
+			@NonNull String message, @NonNull Throwable cause) {
+		return databaseExceptionWithStatementContext(JdbcCallbackContext.current(), context, message, cause);
+	}
 
-		SecureParameterSupport.DiagnosticScrub diagnosticScrub = diagnosticScrubForStatementContext(statementContext);
-		return databaseExceptionWithStatementContext(statementContext, message, cause, diagnosticScrub);
+	static DatabaseException databaseExceptionWithStatementContext(@Nullable StatementExecution execution,
+			StatementContext<?> context, @Nullable String message, Throwable cause) {
+		// Exception accessors, parameter redaction and diagnostic rendering may all reenter the database.
+		boolean beforeContinuityLoss = execution != null && execution.beforeSqliteFailureDiagnostics();
+		DatabaseException wrapped = formatStatementFailure(context, message, cause);
+		if (beforeContinuityLoss) execution.recordSqliteReportedFailure(cause instanceof Error ? cause : wrapped);
+		return wrapped;
+	}
+
+	private static DatabaseException formatStatementFailure(StatementContext<?> context, @Nullable String message, Throwable cause) {
+		if (message == null && cause instanceof DatabaseException exception && exception.areStatementDiagnosticsApplied())
+			return exception;
+
+		boolean useCauseMessage = message == null;
+		if (message == null) message = DatabaseException.messageSafely(cause, "Database operation failed");
+		SecureParameterSupport.DiagnosticScrub scrub = diagnosticScrubForStatementContext(context);
+		if (useCauseMessage && cause instanceof DatabaseException exception
+				&& scrub.redactor() == null && scrub.needleRenderingFailureDescriptions().isEmpty())
+			return exception;
+		return databaseExceptionWithStatementContext(context, message, cause, scrub);
 	}
 
 	@NonNull
@@ -1118,7 +1124,10 @@ public final class Database {
 	 * <p>
 	 * It does <strong>not</strong> participate in the active transaction, if one exists.
 	 * <p>
-	 * The connection is closed as soon as {@link DatabaseMetaDataReader#read(DatabaseMetaData)} completes.
+	 * The reader receives guarded JDBC metadata. Its {@link DatabaseMetaData#getConnection()} returns a guarded
+	 * view of the separate checkout. The metadata and its JDBC views expire when the reader returns. Use them only on the
+	 * reader's thread, under the same rules as {@link #useRawConnection(RawConnectionOperation)}: another thread may
+	 * only cancel a statement the reader creates, until the reader calls its {@code close()} or returns.
 	 * <p>
 	 * See <a href="https://docs.oracle.com/en/java/javase/26/docs/api/java.sql/java/sql/DatabaseMetaData.html">{@code DatabaseMetaData} Javadoc</a> for details.
 	 * <p>
@@ -1131,10 +1140,10 @@ public final class Database {
 	public void readDatabaseMetaData(@NonNull DatabaseMetaDataReader databaseMetaDataReader) {
 		requireNonNull(databaseMetaDataReader);
 
-		performRawConnectionOperation((connection -> {
+		useGuardedConnection(connection -> {
 			databaseMetaDataReader.read(connection.getMetaData());
 			return Optional.empty();
-		}), false);
+		}, false);
 	}
 
 	/**
@@ -1150,15 +1159,34 @@ public final class Database {
 	 * {@link Connection#setAutoCommit(boolean)}, {@link Connection#setCatalog(String)}, {@link Connection#setSchema(String)}, and
 	 * {@link Connection#setNetworkTimeout(java.util.concurrent.Executor, int)} throw {@link IllegalStateException}. Use
 	 * Pyranid transaction APIs instead.
-	 * {@link Connection#unwrap(Class)} may return a guarded, callback-scoped proxy for a vendor interface, but never a
-	 * castable physical {@link Connection}; the proxy blocks lifecycle methods and expires with the callback.
-	 * JDBC objects created from this handle are also guarded: {@link java.sql.Statement#getConnection()} and
+	 * For vendor interfaces, request the driver's connection type with {@link #useRawConnection(Class, RawConnectionOperation)}.
+	 * JDBC objects created from this handle are also guarded. {@link java.sql.Statement#getConnection()} and
 	 * {@link java.sql.DatabaseMetaData#getConnection()} return the Pyranid-managed handle, and
 	 * {@link ResultSet#getStatement()} returns a guarded statement. Guarded statements, resultsets, and metadata refuse
 	 * driver-specific {@code unwrap(...)} calls that could expose the driver's underlying connection.
 	 * <p>
 	 * The connection handle is valid only for the duration of the callback. Do not close it, retain it, or use it after this
 	 * method returns.
+	 * <p>
+	 * Use the handle and the JDBC objects obtained from it only on the thread that runs the callback. Calls from other
+	 * threads throw {@link IllegalStateException}, with one exception: another thread, such as a watchdog, may call
+	 * {@link java.sql.Statement#cancel()} on a statement created from this handle until the callback calls that
+	 * statement's {@code close()} or returns. After that {@code close()}, {@code cancel()} throws
+	 * {@link java.sql.SQLException}; after the callback returns, it throws {@link IllegalStateException}. A statement the
+	 * driver closes by itself, for example one marked {@link java.sql.Statement#closeOnCompletion()} whose result set the
+	 * callback closed, stays cancellable until then, and such a cancel still reaches the driver, which may have reused the
+	 * statement for other work. Call {@code close()} on it first. While a cancel is in progress, the callback's
+	 * {@code close()} of any statement created from this handle, and its return, wait for the driver to finish it, however
+	 * long the driver takes. So no cancel reaches the driver after the callback has closed that statement or returned.
+	 * <p>
+	 * What a cancel stops is up to the driver. SQLite's driver interrupts whatever the connection is running, and the
+	 * interrupt stays pending while any statement on the connection is active, such as one the callback left open or a
+	 * Pyranid stream open in the same transaction. That work then fails with {@code SQLITE_INTERRUPT}. MySQL and MariaDB
+	 * drivers can send {@code KILL QUERY}, which stops whatever the session is running when it arrives.
+	 * <p>
+	 * For other JDBC work across threads, request a driver-specific connection type with
+	 * {@link #useRawConnection(Class, RawConnectionOperation)}. Pyranid does not wait for other threads that use that
+	 * handle.
 	 * <p>
 	 * If the failure this method propagates carries evidence of thread interruption, Pyranid restores the interrupt
 	 * flag before throwing, as long as no Pyranid transaction is open on the calling thread. Inside a transaction this
@@ -1176,41 +1204,48 @@ public final class Database {
 	public <T> Optional<T> useRawConnection(@NonNull RawConnectionOperation<Connection, T> rawConnectionOperation) {
 		requireNonNull(rawConnectionOperation);
 
+		return useGuardedConnection(rawConnectionOperation, true);
+	}
+
+	private <T> Optional<T> useGuardedConnection(RawConnectionOperation<Connection, T> operation, boolean participate) {
 		return performRawConnectionOperation(connection -> {
-			Transaction sqliteTransaction = currentTransaction().filter(owner -> owner.getDatabaseType() == DatabaseType.SQLITE).orElse(null);
-			PyranidRawConnection rawConnection = new PyranidRawConnection(connection, sqliteTransaction);
+			Transaction sqliteTransaction = participate
+					? currentTransaction().filter(owner -> owner.getDatabaseType() == DatabaseType.SQLITE).orElse(null) : null;
+			PyranidRawConnection rawConnection = new PyranidRawConnection(connection, sqliteTransaction, null, true);
 
 			try {
-				Optional<T> result = rawConnectionOperation.perform(rawConnection);
+				Optional<T> result = operation.perform(rawConnection);
 				return result == null ? Optional.empty() : result;
 			} finally {
 				rawConnection.release();
 			}
-		}, true);
+		}, participate);
 	}
 
 	/**
-	 * Performs driver-specific raw JDBC work with a Pyranid-managed connection of the requested type.
+	 * Performs raw JDBC work with a Pyranid-managed connection of the requested type.
 	 * <p>
 	 * If called inside a Pyranid transaction, this operation uses the transaction's connection. Standard JDBC work
 	 * participates in that transaction; driver-extension APIs may impose additional transaction-start or lifecycle rules.
 	 * Otherwise, Pyranid borrows a connection for the duration of the callback and closes it afterwards.
 	 * <p>
-	 * If the managed connection is already an instance of {@code connectionType}, it is passed directly to
-	 * {@code rawConnectionOperation}. Otherwise, Pyranid obtains the requested driver connection through
-	 * {@link Connection#unwrap(Class)}. Failure to obtain the requested type results in a {@link DatabaseException}.
+	 * Requesting {@code Connection.class} supplies the same guarded, callback-scoped JDBC handle as
+	 * {@link #useRawConnection(RawConnectionOperation)}, with the same thread rules.
 	 * <p>
-	 * <strong>Unlike {@link #useRawConnection(RawConnectionOperation)}, the connection supplied by this overload is
-	 * unguarded.</strong> This is necessary for concrete driver APIs, but it also means Pyranid cannot prevent operations
-	 * that interfere with its connection and transaction management. Guarding is selected by the overload, so the
-	 * connection remains unguarded when {@code connectionType} is {@code Connection.class}. Do not close the connection,
-	 * retain it, call
-	 * {@link Connection#commit()}, {@link Connection#rollback()}, or {@link Connection#setAutoCommit(boolean)}, or mutate
-	 * connection-wide state such as schema, catalog, client info, holdability, type map, or network timeout.
+	 * Requesting a driver-specific {@link Connection} subtype supplies an <strong>unguarded</strong> handle.
+	 * Pyranid passes the managed connection directly if it implements the requested type, or obtains that type
+	 * through {@link Connection#unwrap(Class)}. Failure to obtain the requested type results in a {@link DatabaseException}.
+	 * Leave {@link Connection#close()}, {@link Connection#commit()}, {@link Connection#rollback()},
+	 * {@link Connection#setAutoCommit(boolean)} and connection-wide settings under Pyranid's control. With SQLite, propagate a
+	 * failure that may have ended the transaction immediately. A later write through the unguarded handle can
+	 * autocommit inside the callback, leaving the outcome {@link TransactionResult#IN_DOUBT}.
 	 * <p>
 	 * The connection and every object obtained from it are valid only for the duration of the callback. Statements, result
 	 * sets, appenders, readers, and other derived resources must be closed before this method returns. Retaining or using any
-	 * of these objects after the callback returns has undefined behavior.
+	 * of these objects after the callback returns has undefined behavior. Pyranid does not confine a driver-specific handle
+	 * to the callback's thread, and it does not wait for other threads that use it. Finish every such call, including
+	 * {@link java.sql.Statement#cancel()}, before the callback returns. A late cancel can interrupt later work on the same
+	 * connection, such as the transaction's next statement or, with a pool, another caller's statement.
 	 * <p>
 	 * If the failure this method propagates carries evidence of thread interruption, Pyranid restores the interrupt
 	 * flag before throwing, as long as no Pyranid transaction is open on the calling thread. Inside a transaction this
@@ -1218,12 +1253,13 @@ public final class Database {
 	 * handles one of these failures inside a transaction and wants to act on the cancellation must call
 	 * {@link Thread#interrupt()} itself.
 	 *
-	 * @param connectionType         driver connection class or interface to expose
-	 * @param rawConnectionOperation the driver-specific raw JDBC operation to perform
+	 * @param connectionType         {@code Connection.class} for guarded JDBC access, or a driver-specific connection subtype
+	 * @param rawConnectionOperation the raw JDBC operation to perform
 	 * @param <C>                    the requested connection type
 	 * @param <T>                    the type to be returned
 	 * @return the operation result
 	 * @throws DatabaseException if connection acquisition, unwrapping, callback execution, or cleanup fails
+	 * @throws IllegalArgumentException if the supplied class token is not a JDBC connection type
 	 * @since 4.7.0
 	 */
 	@NonNull
@@ -1232,16 +1268,26 @@ public final class Database {
 		requireNonNull(connectionType);
 		requireNonNull(rawConnectionOperation);
 
+		if (connectionType == Connection.class)
+			return useRawConnection(guarded -> rawConnectionOperation.perform(connectionType.cast(guarded)));
+		if (!Connection.class.isAssignableFrom(connectionType))
+			throw new IllegalArgumentException("The requested driver type must extend java.sql.Connection");
+
 		return performRawConnectionOperation(connection -> {
-			C rawConnection = connectionType.isInstance(connection)
-					? connectionType.cast(connection)
-					: connection.unwrap(connectionType);
+			Transaction owner = currentTransaction().filter(transaction -> transaction.getDatabaseType() == DatabaseType.SQLITE).orElse(null);
+			if (owner != null) owner.beginUnguardedJdbc();
+			try {
+				C rawConnection = connectionType.isInstance(connection)
+						? connectionType.cast(connection)
+						: connection.unwrap(connectionType);
+				if (rawConnection == null)
+					throw new SQLException(format("Connection.unwrap(%s) returned null", connectionType.getName()));
 
-			if (rawConnection == null)
-				throw new SQLException(format("Connection.unwrap(%s) returned null", connectionType.getName()));
-
-			Optional<T> result = rawConnectionOperation.perform(rawConnection);
-			return result == null ? Optional.empty() : result;
+				Optional<T> result = rawConnectionOperation.perform(rawConnection);
+				return result == null ? Optional.empty() : result;
+			} finally {
+				if (owner != null) owner.finishedUnguardedJdbc();
+			}
 		}, true);
 	}
 
@@ -1597,7 +1643,9 @@ public final class Database {
 				if (connection != null && transaction.isPresent()) transaction.get().recordSuspectFailure(e);
 				throw e;
 			} catch (Exception e) {
+				boolean beforeContinuityLoss = connection != null && transaction.isPresent() && transaction.get().beforeSqliteFailureDiagnostics();
 				DatabaseException wrapped = databaseExceptionWithRawConnectionContext(e);
+				if (beforeContinuityLoss) transaction.get().recordSqliteReportedFailure(wrapped);
 				thrown = wrapped;
 				if (connection != null && transaction.isPresent()) transaction.get().recordSuspectFailure(wrapped);
 				throw wrapped;

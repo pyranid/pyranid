@@ -24,7 +24,11 @@ import java.sql.SQLException;
 /**
  * Customizes a {@link PreparedStatement} before execution.
  * <p>
- * Used by {@link Query#customize(PreparedStatementCustomizer)}.
+ * Used by {@link Query#customize(PreparedStatementCustomizer)}. Pyranid supplies a guarded statement
+ * for this callback and handles its execution and cleanup. The application may call
+ * {@link PreparedStatement#cancel()} from another thread until Pyranid starts closing the statement. After that,
+ * {@code cancel()} throws {@link SQLException} without reaching the driver. Every other use of the statement, and of
+ * JDBC objects obtained from it, works only on the callback's thread, during the callback.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 4.0.0

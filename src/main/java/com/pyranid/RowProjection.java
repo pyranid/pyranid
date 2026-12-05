@@ -41,8 +41,7 @@ final class RowProjection<T> implements AutoCloseable {
 		DefaultRow row = new DefaultRow(this, context, rows, executor);
 		try {
 			Optional<T> value = requireNonNull(this.callback).map(row);
-			if (value == null) throw new DatabaseException("RowMapper.map returned a null Optional");
-			return value;
+			return requireNonNull(value, "RowMapper.map returned a null Optional");
 		} finally {
 			row.invalidate();
 		}

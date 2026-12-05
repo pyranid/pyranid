@@ -24,7 +24,7 @@ package com.pyranid;
  */
 record CapabilityFlags(boolean supportsReadOnlyTransactions,
 											 boolean supportsTransactionIsolationOptions,
-											 boolean supportsTemporalRoundTrip,
+											 boolean supportsStandaloneTimeColumn,
 											 boolean supportsServerSideStreaming,
 											 boolean supportsSqlArrays,
 											 boolean supportsNativeJson,
@@ -44,7 +44,7 @@ record CapabilityFlags(boolean supportsReadOnlyTransactions,
 	static final class Builder {
 		private boolean supportsReadOnlyTransactions;
 		private boolean supportsTransactionIsolationOptions;
-		private boolean supportsTemporalRoundTrip;
+		private boolean supportsStandaloneTimeColumn;
 		private boolean supportsServerSideStreaming;
 		private boolean supportsSqlArrays;
 		private boolean supportsNativeJson;
@@ -59,7 +59,7 @@ record CapabilityFlags(boolean supportsReadOnlyTransactions,
 		private Builder() {
 			this.supportsReadOnlyTransactions = true;
 			this.supportsTransactionIsolationOptions = true;
-			this.supportsTemporalRoundTrip = true;
+			this.supportsStandaloneTimeColumn = true;
 			this.supportsServerSideStreaming = false;
 			this.supportsSqlArrays = false;
 			this.supportsNativeJson = false;
@@ -82,8 +82,8 @@ record CapabilityFlags(boolean supportsReadOnlyTransactions,
 			return this;
 		}
 
-		Builder supportsTemporalRoundTrip(boolean supportsTemporalRoundTrip) {
-			this.supportsTemporalRoundTrip = supportsTemporalRoundTrip;
+		Builder supportsStandaloneTimeColumn(boolean supportsStandaloneTimeColumn) {
+			this.supportsStandaloneTimeColumn = supportsStandaloneTimeColumn;
 			return this;
 		}
 
@@ -141,7 +141,7 @@ record CapabilityFlags(boolean supportsReadOnlyTransactions,
 			return new CapabilityFlags(
 					this.supportsReadOnlyTransactions,
 					this.supportsTransactionIsolationOptions,
-					this.supportsTemporalRoundTrip,
+					this.supportsStandaloneTimeColumn,
 					this.supportsServerSideStreaming,
 					this.supportsSqlArrays,
 					this.supportsNativeJson,

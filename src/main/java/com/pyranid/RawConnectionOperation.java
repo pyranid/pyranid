@@ -24,14 +24,33 @@ import java.util.Optional;
 /**
  * Performs raw JDBC work with a callback-scoped {@link Connection} managed by {@link Database}.
  * <p>
- * The connection type and safeguards depend on the {@code useRawConnection(...)} overload. The overload that accepts only
- * this operation supplies a guarded standard JDBC connection. The overload that also accepts a connection class supplies
- * an unguarded driver connection of the requested type so driver-specific APIs can be used.
+ * {@link Database#useRawConnection(RawConnectionOperation)} supplies a guarded JDBC connection. Requesting
+ * {@code Connection.class} explicitly supplies the same guarded handle. Requesting a driver-specific
+ * {@link Connection} subtype supplies an unguarded handle for that driver's APIs.
  * <p>
  * In either case, the connection is valid only for the duration of the callback. Do not close it, retain it, manage
  * transaction lifecycle directly from it, or mutate connection-wide state such as schema, catalog, client info,
  * holdability, type map, or network timeout. All statements, result sets, appenders, readers, and other objects obtained
  * from the connection must be closed before the callback returns.
+ * <p>
+ * The guarded handle and the JDBC objects obtained from it work only on the thread that runs the callback. Another
+ * thread may call {@link java.sql.Statement#cancel()} on a statement the callback created, until the callback calls the
+ * statement's {@code close()} or returns. Every other call from another thread throws {@link IllegalStateException}. Pyranid does not
+ * confine a driver-specific handle to the callback's thread, and it does not wait for other threads that use it: finish
+ * every such call, including {@code cancel()}, before the callback returns. See
+ * {@link Database#useRawConnection(RawConnectionOperation)} for what a cancel stops.
+ * <p>
+ * If the connection's type map maps a type name to a {@code SQLData} class or an Oracle factory, the guarded handle
+ * refuses reads the driver might convert with that map, judged from JDBC metadata: {@code getObject} and
+ * {@code getArray} on structured, distinct, {@code REF} and {@code JAVA_OBJECT} columns, on columns whose SQL type
+ * name matches a map key (compared without schema, quotes or case), and on {@code ARRAY}, {@code SQLXML}, {@code OTHER}
+ * and vendor-typed columns whose type name cannot be read; reads of SQL array elements of those types or of an unknown
+ * type; and every {@link java.sql.Struct#getAttributes()}, {@link java.sql.Ref#getObject()} and
+ * {@link java.sql.CallableStatement} {@code getObject} or {@code getArray} call, whatever its arguments. Typed getters and
+ * other columns read as usual. Built-in mapping applies the same rule to every column of a result it maps. It also
+ * refuses a {@link java.sql.Array} it would return, for example as an {@code Object} result, if the map could convert
+ * its elements, their type cannot be determined, or they are themselves arrays. Request a driver-specific connection to
+ * read the refused values.
  *
  * @param <C> the connection type made available to the operation
  * @param <R> the operation result type

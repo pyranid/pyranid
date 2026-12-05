@@ -25,7 +25,9 @@ import java.util.List;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Contract for binding parameters to SQL prepared statements.
+ * Contract for binding parameters to SQL prepared statements. During a Pyranid query, the supplied statement
+ * and JDBC objects reached through it are guarded and scoped to the binding callback. They work only on the callback's
+ * thread.
  * <p>
  * A production-ready concrete implementation is available via the following static methods:
  * <ul>

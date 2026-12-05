@@ -91,22 +91,24 @@ class MetricsLifecycleRegressionTests {
 	}
 
 	@Test
-	void everyPhysicalBeginPhaseReportsSqlRuntimeAndErrorFailuresExactlyOnce() {
-		for (MetricsCollector.PhysicalTransactionBeginFailurePhase phase : MetricsCollector.PhysicalTransactionBeginFailurePhase.values())
+	void genericPhysicalBeginPhasesReportSqlRuntimeAndErrorFailuresExactlyOnce() {
+		for (MetricsCollector.PhysicalTransactionBeginFailurePhase phase : MetricsCollector.PhysicalTransactionBeginFailurePhase.values()) {
+			String selected = switch (phase) {
+				case ACQUIRE_CONNECTION -> "never";
+				case READ_INITIAL_AUTOCOMMIT -> "getAutoCommit";
+				case READ_INITIAL_ISOLATION -> "getTransactionIsolation";
+				case READ_INITIAL_READ_ONLY -> "isReadOnly";
+				case SET_READ_ONLY -> "setReadOnly";
+				case SET_AUTOCOMMIT_FALSE -> "setAutoCommit";
+				case SET_ISOLATION -> "setTransactionIsolation";
+				case INSTALL_SQLITE_ROLLBACK_LISTENER -> null; // Requires the Xerial driver in SqliteRollbackMonitorIT.
+			};
+			if (selected == null) continue;
 			for (Throwable original : List.of(new SQLException("begin SQL failure", "HY000"),
 					new IllegalStateException("begin runtime failure"), new AssertionError("begin error"))) {
 				Collector collector = new Collector();
 				AtomicInteger acquisitions = new AtomicInteger();
 				Connection connection = proxy(Connection.class, (method, args) -> {
-					String selected = switch (phase) {
-						case ACQUIRE_CONNECTION -> "never";
-						case READ_INITIAL_AUTOCOMMIT -> "getAutoCommit";
-						case READ_INITIAL_ISOLATION -> "getTransactionIsolation";
-						case READ_INITIAL_READ_ONLY -> "isReadOnly";
-						case SET_READ_ONLY -> "setReadOnly";
-						case SET_AUTOCOMMIT_FALSE -> "setAutoCommit";
-						case SET_ISOLATION -> "setTransactionIsolation";
-					};
 					if (method.getName().equals(selected)) throw original;
 					return switch (method.getName()) {
 						case "getAutoCommit" -> true;
@@ -139,6 +141,7 @@ class MetricsLifecycleRegressionTests {
 				assertFalse(transaction.didPhysicalTransactionBeginSuccessfully());
 				assertFalse(transaction.getConnectionLock().isLocked());
 			}
+		}
 	}
 
 	@Test

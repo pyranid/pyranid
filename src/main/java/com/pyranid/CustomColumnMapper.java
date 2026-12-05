@@ -29,6 +29,8 @@ import java.util.Optional;
  * <p>
  * When mapping JavaBean or {@link Record} rows, custom column mappers are applied to matched properties
  * or components. Row-type custom mapping is intended for single-column results that represent the target value itself.
+ * During a Pyranid query, the cursor and JDBC handles in the column value are guarded and valid for this callback, on
+ * the thread that calls it.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 3.0.0
@@ -37,7 +39,10 @@ public interface CustomColumnMapper {
 	/**
 	 * Perform custom mapping of a {@link ResultSet} column: given a {@code resultSetValue}, optionally return an instance of {@code targetType} instead.
 	 * <p>
-	 * This method is only invoked when {@code resultSetValue} is non-null.
+	 * This method is only invoked when {@code resultSetValue} is non-null. During a managed query, read any
+	 * cursor or locator in that value before returning. JDBC views obtained here expire with this invocation, and calls on
+	 * them from another thread throw {@link IllegalStateException}. To process a value on another thread, read it here and
+	 * pass the data rather than the JDBC object.
 	 * <p>
 	 * If this method throws {@link SQLException}, the default {@link ResultSetMapper} wraps it in {@link DatabaseException}
 	 * so row-plan caching settings do not affect the exception type observed by callers.

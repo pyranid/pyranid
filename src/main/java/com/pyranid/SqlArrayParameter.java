@@ -67,8 +67,8 @@ public interface SqlArrayParameter<E> {
 
 	/**
 	 * Gets the elements of this SQL ARRAY. The array and class-token factories preserve the supplied
-	 * component type. The list-only factory infers a homogeneous component class when possible and
-	 * otherwise returns an {@code Object[]}. {@link #getElementList()} works for either representation.
+	 * component type. The list-only factory returns an {@code Object[]} for every non-null list.
+	 * {@link #getElementList()} works for each factory.
 	 *
 	 * @return the elements of this SQL ARRAY
 	 */

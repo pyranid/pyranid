@@ -20,9 +20,11 @@ import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.NotThreadSafe;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.CallableStatement;
@@ -39,69 +41,249 @@ import java.sql.Savepoint;
 import java.sql.ShardingKey;
 import java.sql.Statement;
 import java.sql.Struct;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executor;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Guarded raw JDBC connection handle exposed by {@link Database#useRawConnection(RawConnectionOperation)}.
+ * Callback-scoped handle used for standard JDBC access through either {@code Database.useRawConnection} overload.
+ * <p>
+ * The handle and its views work only on the thread that created it. In a raw callback the one exception is
+ * {@link Statement#cancel()} on a statement the callback created, which any thread may call until the callback calls the
+ * statement's {@code close()} or the handle is released. A statement the driver closes by itself stays cancellable until
+ * then.
  */
 @NotThreadSafe
 final class PyranidRawConnection implements Connection {
-	@NonNull
-	private final Connection connection;
+	private @Nullable Connection connection;
 	private final Thread ownerThread = Thread.currentThread();
 	private volatile boolean released;
+	// True only for useRawConnection and readDatabaseMetaData handles. Statements other callbacks create stay confined.
+	private final boolean crossThreadCancel;
+	// Only with crossThreadCancel. Held while a driver cancels a statement for another thread, and while a statement stops
+	// being cancellable, so neither a close nor release() can overtake a cancel already under way. Fair, so a thread that
+	// keeps cancelling cannot hold off a close or release() that is waiting.
+	private final @Nullable ReentrantLock cancelLock;
+	// Cancel handles, one per native statement and shared by all its views. Views hold their handle strongly; this map
+	// holds statements and handles weakly, so a statement the driver closes or the callback drops can still be collected
+	// while the callback runs. Created on first use and used only on the owner thread.
+	private @Nullable Map<StatementKey, WeakReference<CrossThreadCancel>> cancellations;
+	private @Nullable ReferenceQueue<Statement> collectedStatements;
+	private @Nullable ResultSet borrowedCursor;
+	private @Nullable Statement borrowedStatement;
+	private boolean cursorStatementKnown;
+	private GuardedJdbcValue.@Nullable TypeMap typeMap;
+	private final Map<GuardedJdbcValue, Object> activeViews = new java.util.WeakHashMap<>();
 	@Nullable
 	private Transaction sqliteTransaction;
+
 
 	PyranidRawConnection(@NonNull Connection connection) {
 		this(connection, null);
 	}
 
 	PyranidRawConnection(@NonNull Connection connection, @Nullable Transaction sqliteTransaction) {
+		this(connection, sqliteTransaction, null);
+	}
+
+	PyranidRawConnection(@NonNull Connection connection, @Nullable Transaction sqliteTransaction, GuardedJdbcValue.@Nullable TypeMap typeMap) {
+		this(connection, sqliteTransaction, typeMap, false);
+	}
+
+	PyranidRawConnection(@NonNull Connection connection, @Nullable Transaction sqliteTransaction,
+			GuardedJdbcValue.@Nullable TypeMap typeMap, boolean crossThreadCancel) {
 		this.connection = requireNonNull(connection);
 		this.sqliteTransaction = sqliteTransaction;
+		this.typeMap = typeMap;
+		this.crossThreadCancel = crossThreadCancel;
+		this.cancelLock = crossThreadCancel ? new ReentrantLock(true) : null;
+	}
+
+	GuardedJdbcValue.TypeMap configuredTypeMap() throws SQLException {
+		if (this.typeMap == null) this.typeMap = GuardedJdbcValue.configuredTypeMap(connection());
+		return this.typeMap;
 	}
 
 	void release() {
-		this.released = true;
+		ReentrantLock lock = this.cancelLock;
+		if (lock == null) {
+			this.released = true;
+		} else {
+			lock.lock();
+			try {
+				this.released = true;
+				Map<StatementKey, WeakReference<CrossThreadCancel>> cancellations = this.cancellations;
+				if (cancellations != null) {
+					for (WeakReference<CrossThreadCancel> reference : cancellations.values()) {
+						CrossThreadCancel cancellation = reference.get();
+						if (cancellation != null) cancellation.statement = null;
+					}
+				}
+				this.cancellations = null;
+				this.collectedStatements = null;
+			} finally {
+				lock.unlock();
+			}
+		}
+		this.activeViews.clear();
+		this.borrowedCursor = null;
+		this.borrowedStatement = null;
+		this.connection = null;
 		this.sqliteTransaction = null;
+	}
+
+	<T> T guard(Class<T> declaredType, T value) {
+		assertUsable();
+		return declaredType.cast(GuardedJdbcValue.wrap(this, declaredType, value, false, null));
+	}
+
+	/**
+	 * Returns what lets any thread cancel a statement the callback created, or null if this handle confines its statements
+	 * to the owner thread. Every view of the same native statement shares one.
+	 */
+	GuardedJdbcValue.@Nullable Cancellation cancellation(Statement statement) {
+		if (!this.crossThreadCancel) return null;
+		assertUsable();
+		Map<StatementKey, WeakReference<CrossThreadCancel>> cancellations = this.cancellations;
+		ReferenceQueue<Statement> collected = this.collectedStatements;
+		if (cancellations == null || collected == null) {
+			this.cancellations = cancellations = new HashMap<>();
+			this.collectedStatements = collected = new ReferenceQueue<>();
+		}
+		for (Reference<? extends Statement> key; (key = collected.poll()) != null; ) cancellations.remove(key);
+		WeakReference<CrossThreadCancel> existing = cancellations.get(new StatementKey(statement, null));
+		CrossThreadCancel cancellation = existing == null ? null : existing.get();
+		if (cancellation == null) {
+			cancellation = new CrossThreadCancel(statement);
+			cancellations.put(new StatementKey(statement, collected), new WeakReference<>(cancellation));
+		}
+		return cancellation;
+	}
+
+	/**
+	 * Called on the owner thread before the callback closes a statement another thread may cancel. Returns false if the
+	 * callback already closed it: the close must then not reach the driver, which may have given the same native
+	 * statement to other work, as Connector/J's statement cache does.
+	 */
+	boolean closing(CrossThreadCancel cancellation) {
+		ReentrantLock lock = requireNonNull(this.cancelLock);
+		lock.lock();
+		try {
+			Statement target = cancellation.statement;
+			if (target == null) return false;
+			Map<StatementKey, WeakReference<CrossThreadCancel>> cancellations = this.cancellations;
+			if (cancellations != null) cancellations.remove(new StatementKey(target, null));
+			cancellation.statement = null;
+			return true;
+		} finally {
+			lock.unlock();
+		}
+	}
+
+	/** Identifies a native statement by identity without keeping it reachable. */
+	private static final class StatementKey extends WeakReference<Statement> {
+		private final int hash;
+
+		private StatementKey(Statement statement, @Nullable ReferenceQueue<Statement> queue) {
+			super(statement, queue);
+			this.hash = System.identityHashCode(statement);
+		}
+
+		@Override
+		public int hashCode() {
+			return this.hash;
+		}
+
+		@Override
+		public boolean equals(@Nullable Object other) {
+			if (this == other) return true;
+			if (!(other instanceof StatementKey key)) return false;
+			Statement statement = get();
+			return statement != null && statement == key.get();
+		}
+	}
+
+	/**
+	 * Lets any thread cancel one statement the callback created. The scope's lock is held until the driver's cancel
+	 * returns, so no cancel reaches the driver after the callback calls the statement's close() or returns. By then the
+	 * statement may be closed or cached by the driver for other work, and the connection may belong to other work. A pool
+	 * that wraps one driver statement in several objects, as HikariCP does for the statement behind a metadata result
+	 * set, gets one handle per wrapper.
+	 */
+	final class CrossThreadCancel implements GuardedJdbcValue.Cancellation {
+		// Null once the callback calls close() or returns.
+		private volatile @Nullable Statement statement;
+
+		private CrossThreadCancel(Statement statement) {
+			this.statement = statement;
+		}
+
+		@Override
+		public void cancel() throws SQLException {
+			ReentrantLock lock = requireNonNull(PyranidRawConnection.this.cancelLock);
+			lock.lock();
+			try {
+				if (PyranidRawConnection.this.released) throw expired();
+				Statement target = this.statement;
+				if (target == null) throw new SQLException(STATEMENT_CLOSED);
+				target.cancel();
+			} finally {
+				lock.unlock();
+			}
+		}
+	}
+
+	<T> T guardCallback(Class<T> declaredType, T value) {
+		assertUsable();
+		if (declaredType == ResultSet.class) this.borrowedCursor = (ResultSet) value;
+		else if (Statement.class.isAssignableFrom(declaredType)) this.borrowedStatement = (Statement) value;
+		return declaredType.cast(GuardedJdbcValue.wrap(this, declaredType, value, true, null));
+	}
+
+	PreparedStatement guardCustomizer(PreparedStatement statement, StatementCancellation cancellation) {
+		assertUsable();
+		this.borrowedStatement = statement;
+		return GuardedJdbcValue.customizer(this, statement, cancellation);
+	}
+
+	static @Nullable Object guardMappedValue(@Nullable Object value) {
+		StatementExecution origin = JdbcCallbackContext.current();
+		return GuardedJdbcValue.mappedValue(value, origin != null && origin.typeMapsUnsupported());
+	}
+
+	private Connection connection() {
+		assertUsable();
+		return requireNonNull(this.connection);
 	}
 
 	/** Internal metadata recovery must not expose transaction controls through the public raw handle. */
 	Connection metadataConnection() {
-		assertUsable();
-		if (Thread.currentThread() != this.ownerThread)
-			throw new IllegalStateException("Raw parameter metadata must be read on the callback thread");
-		return this.connection;
+		return connection();
 	}
 
 	@Override
 	public Statement createStatement() throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.createStatement(), Statement.class);
+		return guard(Statement.class, connection().createStatement());
 	}
 
 	@Override
 	public PreparedStatement prepareStatement(String sql) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareStatement(sql), PreparedStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareStatement(sql), PreparedStatement.class);
 	}
 
 	@Override
 	public CallableStatement prepareCall(String sql) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareCall(sql), CallableStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareCall(sql), CallableStatement.class);
 	}
 
 	@Override
 	public String nativeSQL(String sql) throws SQLException {
-		assertUsable();
-		return this.connection.nativeSQL(sql);
+		return connection().nativeSQL(sql);
 	}
 
 	@Override
@@ -111,8 +293,7 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public boolean getAutoCommit() throws SQLException {
-		assertUsable();
-		return this.connection.getAutoCommit();
+		return connection().getAutoCommit();
 	}
 
 	@Override
@@ -132,14 +313,12 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public boolean isClosed() throws SQLException {
-		assertUsable();
-		return this.connection.isClosed();
+		return connection().isClosed();
 	}
 
 	@Override
 	public DatabaseMetaData getMetaData() throws SQLException {
-		assertUsable();
-		return guardedDatabaseMetaData(this.connection.getMetaData());
+		return guard(DatabaseMetaData.class, connection().getMetaData());
 	}
 
 	@Override
@@ -149,8 +328,7 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public boolean isReadOnly() throws SQLException {
-		assertUsable();
-		return this.connection.isReadOnly();
+		return connection().isReadOnly();
 	}
 
 	@Override
@@ -160,8 +338,7 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public String getCatalog() throws SQLException {
-		assertUsable();
-		return this.connection.getCatalog();
+		return connection().getCatalog();
 	}
 
 	@Override
@@ -171,49 +348,45 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public int getTransactionIsolation() throws SQLException {
-		assertUsable();
-		return this.connection.getTransactionIsolation();
+		return connection().getTransactionIsolation();
 	}
 
 	@Override
 	public SQLWarning getWarnings() throws SQLException {
-		assertUsable();
-		return this.connection.getWarnings();
+		return guard(SQLWarning.class, connection().getWarnings());
 	}
 
 	@Override
 	public void clearWarnings() throws SQLException {
 		assertUsable();
-		this.connection.clearWarnings();
+		connection().clearWarnings();
 	}
 
 	@Override
 	public Statement createStatement(int resultSetType,
 																	 int resultSetConcurrency) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.createStatement(resultSetType, resultSetConcurrency), Statement.class);
+		return guard(Statement.class, connection().createStatement(resultSetType, resultSetConcurrency));
 	}
 
 	@Override
 	public PreparedStatement prepareStatement(String sql,
 																						int resultSetType,
 																						int resultSetConcurrency) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareStatement(sql, resultSetType, resultSetConcurrency), PreparedStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareStatement(sql, resultSetType, resultSetConcurrency), PreparedStatement.class);
 	}
 
 	@Override
 	public CallableStatement prepareCall(String sql,
 																			 int resultSetType,
 																			 int resultSetConcurrency) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareCall(sql, resultSetType, resultSetConcurrency), CallableStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareCall(sql, resultSetType, resultSetConcurrency), CallableStatement.class);
 	}
 
 	@Override
 	public Map<String, Class<?>> getTypeMap() throws SQLException {
 		assertUsable();
-		return this.connection.getTypeMap();
+		Map<String, Class<?>> types = connection().getTypeMap();
+		return types == null ? null : java.util.Collections.unmodifiableMap(new java.util.HashMap<>(types));
 	}
 
 	@Override
@@ -228,8 +401,7 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public int getHoldability() throws SQLException {
-		assertUsable();
-		return this.connection.getHoldability();
+		return connection().getHoldability();
 	}
 
 	@Override
@@ -256,8 +428,7 @@ final class PyranidRawConnection implements Connection {
 	public Statement createStatement(int resultSetType,
 																	 int resultSetConcurrency,
 																	 int resultSetHoldability) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.createStatement(resultSetType, resultSetConcurrency, resultSetHoldability), Statement.class);
+		return guard(Statement.class, connection().createStatement(resultSetType, resultSetConcurrency, resultSetHoldability));
 	}
 
 	@Override
@@ -265,8 +436,7 @@ final class PyranidRawConnection implements Connection {
 																						int resultSetType,
 																						int resultSetConcurrency,
 																						int resultSetHoldability) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareStatement(sql, resultSetType, resultSetConcurrency, resultSetHoldability), PreparedStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareStatement(sql, resultSetType, resultSetConcurrency, resultSetHoldability), PreparedStatement.class);
 	}
 
 	@Override
@@ -274,59 +444,50 @@ final class PyranidRawConnection implements Connection {
 																			 int resultSetType,
 																			 int resultSetConcurrency,
 																			 int resultSetHoldability) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareCall(sql, resultSetType, resultSetConcurrency, resultSetHoldability), CallableStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareCall(sql, resultSetType, resultSetConcurrency, resultSetHoldability), CallableStatement.class);
 	}
 
 	@Override
 	public PreparedStatement prepareStatement(String sql,
 																						int autoGeneratedKeys) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareStatement(sql, autoGeneratedKeys), PreparedStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareStatement(sql, autoGeneratedKeys), PreparedStatement.class);
 	}
 
 	@Override
 	public PreparedStatement prepareStatement(String sql,
 																						int[] columnIndexes) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareStatement(sql, columnIndexes), PreparedStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareStatement(sql, columnIndexes), PreparedStatement.class);
 	}
 
 	@Override
 	public PreparedStatement prepareStatement(String sql,
 																						String[] columnNames) throws SQLException {
-		assertUsable();
-		return guardedStatement(this.connection.prepareStatement(sql, columnNames), PreparedStatement.class);
+		return prepareGuardedStatement(() -> connection().prepareStatement(sql, columnNames), PreparedStatement.class);
 	}
 
 	@Override
 	public Clob createClob() throws SQLException {
-		assertUsable();
-		return this.connection.createClob();
+		return guard(Clob.class, connection().createClob());
 	}
 
 	@Override
 	public Blob createBlob() throws SQLException {
-		assertUsable();
-		return this.connection.createBlob();
+		return guard(Blob.class, connection().createBlob());
 	}
 
 	@Override
 	public NClob createNClob() throws SQLException {
-		assertUsable();
-		return this.connection.createNClob();
+		return guard(NClob.class, connection().createNClob());
 	}
 
 	@Override
 	public SQLXML createSQLXML() throws SQLException {
-		assertUsable();
-		return this.connection.createSQLXML();
+		return guard(SQLXML.class, connection().createSQLXML());
 	}
 
 	@Override
 	public boolean isValid(int timeout) throws SQLException {
-		assertUsable();
-		return this.connection.isValid(timeout);
+		return connection().isValid(timeout);
 	}
 
 	@Override
@@ -342,28 +503,29 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public String getClientInfo(String name) throws SQLException {
-		assertUsable();
-		return this.connection.getClientInfo(name);
+		return connection().getClientInfo(name);
 	}
 
 	@Override
 	public Properties getClientInfo() throws SQLException {
 		assertUsable();
-		return this.connection.getClientInfo();
+		Properties info = connection().getClientInfo();
+		if (info == null) return null;
+		Properties copy = new Properties();
+		for (String name : info.stringPropertyNames()) copy.setProperty(name, info.getProperty(name));
+		return copy;
 	}
 
 	@Override
 	public Array createArrayOf(String typeName,
 														 Object[] elements) throws SQLException {
-		assertUsable();
-		return this.connection.createArrayOf(typeName, elements);
+		return guard(Array.class, connection().createArrayOf(typeName, (Object[]) GuardedJdbcValue.argument(this, elements)));
 	}
 
 	@Override
 	public Struct createStruct(String typeName,
 														 Object[] attributes) throws SQLException {
-		assertUsable();
-		return this.connection.createStruct(typeName, attributes);
+		return guard(Struct.class, connection().createStruct(typeName, (Object[]) GuardedJdbcValue.argument(this, attributes)));
 	}
 
 	@Override
@@ -373,8 +535,7 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public String getSchema() throws SQLException {
-		assertUsable();
-		return this.connection.getSchema();
+		return connection().getSchema();
 	}
 
 	@Override
@@ -390,8 +551,7 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public int getNetworkTimeout() throws SQLException {
-		assertUsable();
-		return this.connection.getNetworkTimeout();
+		return connection().getNetworkTimeout();
 	}
 
 	@Override
@@ -430,246 +590,35 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public <T> T unwrap(Class<T> iface) throws SQLException {
-		assertUsable();
-
-		if (iface == null)
-			throw new SQLException("Expected a JDBC wrapper interface");
-
-		if (iface.isInstance(this))
-			return iface.cast(this);
-
-		if (Connection.class.isAssignableFrom(iface))
-			throw new SQLException(format(
-					"Cannot unwrap Pyranid-managed Connection to %s because that would bypass Pyranid connection lifecycle management",
-					iface.getName()));
-
-		Object unwrapped = iface.isInstance(this.connection)
-				? this.connection
-				: this.connection.unwrap(iface);
-
-		if (!(unwrapped instanceof Connection))
-			return iface.cast(unwrapped);
-
-		if (!iface.isInterface())
-			throw new SQLException(format(
-					"Cannot safely unwrap Pyranid-managed Connection to concrete type %s", iface.getName()));
-
-		return guardedVendorConnectionInterface(unwrapped, iface);
+		if (isWrapperFor(iface)) return iface.cast(this);
+		throw new SQLException("Cannot unwrap a Pyranid-managed connection to " + iface.getName());
 	}
 
 	@Override
 	public boolean isWrapperFor(Class<?> iface) throws SQLException {
 		assertUsable();
-
-		if (iface == null)
-			throw new SQLException("Expected a JDBC wrapper interface");
-
-		if (iface.isInstance(this))
-			return true;
-
-		if (Connection.class.isAssignableFrom(iface))
-			return false;
-
-		return iface.isInstance(this.connection) || this.connection.isWrapperFor(iface);
+		if (iface == null) throw new SQLException("Expected a JDBC wrapper interface");
+		return iface.isInterface() && iface.isInstance(this);
 	}
 
-	@NonNull
-	private <T> T guardedStatement(@NonNull T statement,
-																 @NonNull Class<T> statementInterface) {
-		requireNonNull(statement);
-		requireNonNull(statementInterface);
-
-		return statementInterface.cast(Proxy.newProxyInstance(
-				statementInterface.getClassLoader(),
-				new Class<?>[]{statementInterface},
-				(proxy, method, args) -> invokeGuardedJdbcObject(proxy, statement, method, args)));
+	@FunctionalInterface
+	private interface StatementPreparation<T extends Statement> {
+		T prepare() throws SQLException;
 	}
 
-	@NonNull
-	private <T> T guardedVendorConnectionInterface(@NonNull Object target,
-																						 @NonNull Class<T> vendorInterface) {
-		requireNonNull(target);
-		requireNonNull(vendorInterface);
-
-		Object proxy = Proxy.newProxyInstance(
-				vendorInterface.getClassLoader(),
-				new Class<?>[]{vendorInterface},
-				(proxyInstance, method, args) -> invokeGuardedVendorConnection(
-						proxyInstance, target, method, args));
-		return vendorInterface.cast(proxy);
-	}
-
-	private Object invokeGuardedVendorConnection(@NonNull Object proxy,
-																				@NonNull Object target,
-																				@NonNull Method method,
-																				Object[] args) throws Throwable {
-		requireNonNull(proxy);
-		requireNonNull(target);
-		requireNonNull(method);
-
-		if (method.getDeclaringClass() == Object.class) {
-			return switch (method.getName()) {
-				case "equals" -> proxy == (args == null ? null : args[0]);
-				case "hashCode" -> System.identityHashCode(proxy);
-				case "toString" -> format("Pyranid-managed %s", target);
-				default -> invoke(method, target, args);
-			};
-		}
-
+	private <T extends Statement> T prepareGuardedStatement(StatementPreparation<T> preparation, Class<T> statementType) throws SQLException {
 		assertUsable();
-
-		if ("unwrap".equals(method.getName()) && args != null && args.length == 1 && args[0] instanceof Class<?> iface) {
-			if (iface.isInstance(proxy))
-				return iface.cast(proxy);
-
-			throw new SQLException(format(
-					"Cannot unwrap Pyranid-managed vendor connection to %s because that could bypass Pyranid connection lifecycle management",
-					iface.getName()));
+		Transaction sqlite = this.sqliteTransaction;
+		if (sqlite != null) sqlite.checkSqliteTransaction();
+		try {
+			return guard(statementType, preparation.prepare());
+		} catch (SQLException | RuntimeException | Error failure) {
+			if (sqlite != null) sqlite.recordSqliteJdbcFailure(failure);
+			throw failure;
 		}
-
-		if ("isWrapperFor".equals(method.getName()) && args != null && args.length == 1 && args[0] instanceof Class<?> iface)
-			return iface.isInstance(proxy);
-
-		if (isGuardedConnectionOperation(method.getName()))
-			throw guardedOperation(method.getName());
-
-		Object result = invoke(method, target, args);
-
-		if (result == target && method.getReturnType().isInstance(proxy))
-			return proxy;
-
-		if (result instanceof Connection) {
-			if (method.getReturnType().isInstance(this))
-				return this;
-
-			throw new SQLException(format(
-					"Vendor connection method %s returned a Connection type that cannot be exposed safely",
-					method.getName()));
-		}
-
-		return result;
 	}
 
-	private boolean isGuardedConnectionOperation(@NonNull String methodName) {
-		requireNonNull(methodName);
-
-		return switch (methodName) {
-			case "setAutoCommit", "commit", "rollback", "close", "setReadOnly", "setCatalog",
-					"setTransactionIsolation", "setTypeMap", "setHoldability", "setSavepoint",
-					"releaseSavepoint", "setClientInfo", "setSchema", "abort", "setNetworkTimeout",
-					"beginRequest", "endRequest", "setShardingKeyIfValid", "setShardingKey" -> true;
-			default -> false;
-		};
-	}
-
-	@NonNull
-	private DatabaseMetaData guardedDatabaseMetaData(@NonNull DatabaseMetaData databaseMetaData) {
-		requireNonNull(databaseMetaData);
-
-		return (DatabaseMetaData) Proxy.newProxyInstance(
-				DatabaseMetaData.class.getClassLoader(),
-				new Class<?>[]{DatabaseMetaData.class},
-				(proxy, method, args) -> invokeGuardedJdbcObject(proxy, databaseMetaData, method, args));
-	}
-
-	private Object invokeGuardedJdbcObject(@NonNull Object proxy,
-																				 @NonNull Object target,
-																				 @NonNull Method method,
-																				 Object[] args) throws Throwable {
-		requireNonNull(proxy);
-		requireNonNull(target);
-		requireNonNull(method);
-
-		if (method.getDeclaringClass() == Object.class) {
-			return switch (method.getName()) {
-				case "equals" -> proxy == (args == null ? null : args[0]);
-				case "hashCode" -> System.identityHashCode(proxy);
-				case "toString" -> format("Pyranid-managed %s", target);
-				default -> invoke(method, target, args);
-			};
-		}
-
-		assertUsable();
-
-		if ("getConnection".equals(method.getName()) && method.getParameterCount() == 0
-				&& Connection.class.isAssignableFrom(method.getReturnType()))
-			return this;
-
-		if ("unwrap".equals(method.getName()) && args != null && args.length == 1 && args[0] instanceof Class<?> iface) {
-			if (iface.isInstance(proxy))
-				return iface.cast(proxy);
-
-			throw new SQLException(format(
-					"Cannot unwrap Pyranid-managed JDBC object to %s because that could bypass Pyranid connection lifecycle management",
-					iface.getName()));
-		}
-
-		if ("isWrapperFor".equals(method.getName()) && args != null && args.length == 1 && args[0] instanceof Class<?> iface)
-			return iface.isInstance(proxy);
-
-		Object result = invoke(method, target, args);
-
-		if (result instanceof ResultSet resultSet)
-			return guardedResultSet(resultSet, proxy instanceof Statement statement ? statement : null);
-
-		return result;
-	}
-
-	@NonNull
-	private ResultSet guardedResultSet(@NonNull ResultSet resultSet,
-																		 Statement statement) {
-		requireNonNull(resultSet);
-
-		return (ResultSet) Proxy.newProxyInstance(
-				ResultSet.class.getClassLoader(),
-				new Class<?>[]{ResultSet.class},
-				(proxy, method, args) -> invokeGuardedResultSet(proxy, resultSet, statement, method, args));
-	}
-
-	private Object invokeGuardedResultSet(@NonNull Object proxy,
-																				@NonNull ResultSet resultSet,
-																				Statement statement,
-																				@NonNull Method method,
-																				Object[] args) throws Throwable {
-		requireNonNull(proxy);
-		requireNonNull(resultSet);
-		requireNonNull(method);
-
-		if (method.getDeclaringClass() == Object.class) {
-			return switch (method.getName()) {
-				case "equals" -> proxy == (args == null ? null : args[0]);
-				case "hashCode" -> System.identityHashCode(proxy);
-				case "toString" -> format("Pyranid-managed %s", resultSet);
-				default -> invoke(method, resultSet, args);
-			};
-		}
-
-		assertUsable();
-
-		if ("getStatement".equals(method.getName()) && method.getParameterCount() == 0) {
-			if (statement != null)
-				return statement;
-
-			Statement resultSetStatement = (Statement) invoke(method, resultSet, args);
-			return resultSetStatement == null ? null : guardedStatement(resultSetStatement, Statement.class);
-		}
-
-		if ("unwrap".equals(method.getName()) && args != null && args.length == 1 && args[0] instanceof Class<?> iface) {
-			if (iface.isInstance(proxy))
-				return iface.cast(proxy);
-
-			throw new SQLException(format(
-					"Cannot unwrap Pyranid-managed JDBC object to %s because that could bypass Pyranid connection lifecycle management",
-					iface.getName()));
-		}
-
-		if ("isWrapperFor".equals(method.getName()) && args != null && args.length == 1 && args[0] instanceof Class<?> iface)
-			return iface.isInstance(proxy);
-
-		return invoke(method, resultSet, args);
-	}
-
-	private Object invoke(@NonNull Method method,
+	Object invoke(@NonNull Method method,
 												@NonNull Object target,
 												Object[] args) throws Throwable {
 		requireNonNull(method);
@@ -678,14 +627,17 @@ final class PyranidRawConnection implements Connection {
 		Transaction sqlite = this.sqliteTransaction;
 		boolean sqliteExecution = sqlite != null && switch (method.getName()) {
 			case "execute", "executeQuery", "executeUpdate", "executeLargeUpdate", "executeBatch", "executeLargeBatch",
-					"getMoreResults", "updateRow", "insertRow", "deleteRow" -> true;
+					"getMoreResults", "getGeneratedKeys", "next", "previous", "first", "last", "absolute", "relative",
+					"beforeFirst", "afterLast", "updateRow", "insertRow", "deleteRow", "refreshRow" -> true;
 			default -> false;
 		};
 		if (sqliteExecution) sqlite.checkSqliteTransaction();
 		try {
 			return method.invoke(target, args);
 		} catch (InvocationTargetException e) {
-			if (sqliteExecution) sqlite.recordUnverifiedSqliteFailure(e.getCause());
+			// Closing can finalize a partially stepped statement. Always allow cleanup, and remember its failure.
+			if (sqlite != null && (sqliteExecution || "close".equals(method.getName())))
+				sqlite.recordSqliteJdbcFailure(e.getCause());
 			throw e.getCause();
 		}
 	}
@@ -695,9 +647,41 @@ final class PyranidRawConnection implements Connection {
 		return "Pyranid-managed Connection";
 	}
 
-	private void assertUsable() {
-		if (this.released)
-			throw new IllegalStateException("Pyranid-managed Connection handle is no longer valid outside Database.useRawConnection(...) callback");
+	/** Drivers can return the same native cursor or statement via getObject, metadata or a nested cursor. */
+	boolean ownsResource(Object candidate) {
+		if (candidate == this.borrowedCursor || candidate == this.borrowedStatement) return true;
+		if (candidate instanceof Statement && this.borrowedCursor != null && !this.cursorStatementKnown) {
+			try {
+				this.borrowedStatement = this.borrowedCursor.getStatement();
+				this.cursorStatementKnown = true;
+			} catch (SQLException failure) {
+				throw new DatabaseException("Unable to establish ownership of the cursor's statement", failure);
+			}
+		}
+		return candidate == this.borrowedStatement;
+	}
+
+	void retain(GuardedJdbcValue view, Object nativeValue) {
+		assertUsable();
+		this.activeViews.put(view, nativeValue);
+	}
+
+	Object nativeValue(GuardedJdbcValue view) {
+		assertUsable();
+		return requireNonNull(this.activeViews.get(view));
+	}
+
+	void assertUsable() {
+		if (this.released) throw expired();
+		if (Thread.currentThread() != this.ownerThread)
+			throw new IllegalStateException(this.crossThreadCancel
+					? "Pyranid-managed JDBC handle may only be used on its callback's thread. "
+							+ "Another thread may only call Statement.cancel() on a statement the callback created"
+					: "Pyranid-managed JDBC handle may only be used on its callback's thread");
+	}
+
+	private static IllegalStateException expired() {
+		return new IllegalStateException("Pyranid-managed JDBC handle is no longer valid outside its callback");
 	}
 
 	@NonNull

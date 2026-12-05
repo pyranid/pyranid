@@ -49,6 +49,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 4.2.0
  */
+// The default Xerial connection rejects changing its read-only setting after opening.
+@PortableContractCoverageFloor(20)
 public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 	public record DecimalTextRow(BigDecimal amount) {}
 
@@ -521,7 +523,6 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 	protected CapabilityFlags capabilityFlags() {
 		return CapabilityFlags.builder()
 				.supportsReadOnlyTransactions(false)
-				.supportsTransactionIsolationOptions(false)
 				.build();
 	}
 }

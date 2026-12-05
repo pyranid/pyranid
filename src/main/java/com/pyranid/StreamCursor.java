@@ -133,7 +133,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			}
 			this.executor.getMetricsCollectorDispatcher().didOpenStream(this.statementContext, Duration.ofNanos(nanoTime() - this.openStartTime));
 		} catch (DatabaseException e) {
-			DatabaseException wrapped = databaseExceptionWithStatementContext(this.statementContext, e);
+			DatabaseException wrapped = this.lease.statementFailure(e);
 			this.exception = wrapped;
 			this.thrown = wrapped;
 			this.lease.recordFailure(wrapped);
@@ -143,7 +143,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			close();
 			throw wrapped;
 		} catch (Exception e) {
-			DatabaseException wrapped = databaseExceptionWithStatementContext(this.statementContext, e);
+			DatabaseException wrapped = this.lease.statementFailure(e);
 			this.exception = wrapped;
 			this.thrown = wrapped;
 			this.lease.recordFailure(wrapped);
@@ -153,7 +153,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			close();
 			throw wrapped;
 		} catch (Error e) {
-			this.exception = databaseExceptionWithStatementContext(this.statementContext, e);
+			this.exception = this.lease.statementFailure(e);
 			this.thrown = e;
 			this.lease.recordFailure(e);
 			this.openFailed = true;
@@ -173,7 +173,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			try {
 				long startTime = nanoTime();
 				try {
-					this.hasNext = this.resultSet != null && this.resultSet.next();
+					this.hasNext = this.resultSet != null && this.lease.nextResultSetRow(this.resultSet);
 				} finally {
 					this.resultSetMappingNanos += nanoTime() - startTime;
 				}
@@ -183,7 +183,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 					closeCursor();
 				}
 			} catch (SQLException e) {
-				DatabaseException wrapped = databaseExceptionWithStatementContext(this.statementContext, e);
+				DatabaseException wrapped = this.lease.statementFailure(e);
 				this.exception = wrapped;
 				this.thrown = wrapped;
 				this.lease.recordFailure(wrapped);
@@ -198,7 +198,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 				close();
 				throw e;
 			} catch (Error e) {
-				this.exception = databaseExceptionWithStatementContext(this.statementContext, e);
+				this.exception = this.lease.statementFailure(e);
 				this.thrown = e;
 				this.lease.recordFailure(e);
 				this.iterationThrowable = e;
@@ -229,8 +229,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			this.rowsConsumed++;
 			return value;
 		} catch (SQLException e) {
-			DatabaseException wrapped = databaseExceptionWithStatementContext(this.statementContext,
-					this.statementContext.rowMappingFailureMessage(), e);
+			DatabaseException wrapped = this.lease.rowMappingFailure(e);
 			this.exception = wrapped;
 			this.thrown = wrapped;
 			this.lease.recordFailure(wrapped);
@@ -238,7 +237,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			close();
 			throw wrapped;
 		} catch (DatabaseException e) {
-			DatabaseException wrapped = databaseExceptionWithStatementContext(this.statementContext, e);
+			DatabaseException wrapped = this.lease.statementFailure(e);
 			this.exception = wrapped;
 			this.thrown = wrapped;
 			this.lease.recordFailure(wrapped);
@@ -253,8 +252,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			close();
 			throw e;
 		} catch (Error e) {
-			this.exception = databaseExceptionWithStatementContext(this.statementContext,
-					this.statementContext.rowMappingFailureMessage(), e);
+			this.exception = this.lease.rowMappingFailure(e);
 			this.thrown = e;
 			this.lease.recordFailure(e);
 			this.iterationThrowable = e;
@@ -290,18 +288,26 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 		this.lease.assertCloseThread();
 		this.cursorClosed = true;
 		Throwable cleanupFailure = null;
-		if (this.resultSet != null) {
-			try {
-				this.resultSet.close();
-			} catch (Throwable cleanupException) {
-				cleanupFailure = appendCleanupFailure(cleanupFailure, cleanupException);
+		try {
+			if (this.resultSet != null) {
+				try {
+					this.resultSet.close();
+				} catch (Throwable cleanupException) {
+					this.lease.beforeSqliteFailureDiagnostics();
+					cleanupFailure = appendCleanupFailure(cleanupFailure, cleanupException);
+				}
 			}
+		} finally {
+			// The statement stays active while some drivers close an unfinished result by reading the rest of it, so a
+			// customizer's cancel keeps reaching the driver until then, as on the non-streaming path.
+			this.lease.finishCancellation();
 		}
 
 		if (this.preparedStatement != null) {
 			try {
 				this.preparedStatement.close();
 			} catch (Throwable cleanupException) {
+				this.lease.beforeSqliteFailureDiagnostics();
 				cleanupFailure = appendCleanupFailure(cleanupFailure, cleanupException);
 			}
 		}
@@ -336,7 +342,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			if (statementFailure == null && primary == null) statementFailure = cleanupFailure;
 			if (this.exception == null && statementFailure != null)
 				this.exception = statementFailure instanceof Exception failure ? failure
-						: databaseExceptionWithStatementContext(this.statementContext, statementFailure);
+						: this.lease.statementFailure(statementFailure);
 
 			Duration mappingDuration = this.resultSetMappingNanos == 0L ? null : Duration.ofNanos(this.resultSetMappingNanos);
 
@@ -384,7 +390,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 	@Nullable
 	private Throwable normalizeCleanupFailure(@Nullable Throwable failure, @Nullable Throwable primary) {
 		if (failure == null || primary != null || failure instanceof Error) return failure;
-		return databaseExceptionWithStatementContext(this.statementContext, failure);
+		return this.lease.statementFailure(failure);
 	}
 
 	@Nullable
