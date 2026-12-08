@@ -23,8 +23,6 @@ import org.jspecify.annotations.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
-import java.lang.ref.Reference;
-import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -88,10 +86,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
 import static java.lang.String.format;
@@ -214,16 +210,6 @@ class DefaultResultSetMapper implements ResultSetMapper {
 					return createCache(DefaultResultSetMapper.this.planCacheCapacity);
 				}
 			};
-	@NonNull
-	private final Map<ResultSetMetaData, Map<DatabaseDialect, String>> schemaSignatureByResultSetMetaData;
-	@NonNull
-	private final ReentrantLock schemaSignatureByResultSetMetaDataLock;
-	// Cursor identity remains reusable even when a driver creates fresh metadata objects for each row.
-	private final Map<WeakIdentityKey<ResultSet>, Map<WeakIdentityKey<DatabaseDialect>, String>> schemaSignaturesByResultSet = new HashMap<>();
-	private final ReferenceQueue<ResultSet> schemaSignatureResultSets = new ReferenceQueue<>();
-	// A search key is never stored. Its temporary strong referent is guarded by the schema lock and cleared before
-	// releasing that lock; no driver, dialect or application callback runs while it is in use.
-	private final LookupIdentityKey schemaSignatureLookup = new LookupIdentityKey();
 	// A worker retains only a plain JDK weak reference, never a library-owned scope/loader strongly. An active
 	// mapping keeps its scope alive locally; idle empty scopes are reusable until the collector discards them.
 	private final ThreadLocal<WeakReference<MappingResources>> mappingResources = new ThreadLocal<>();
@@ -654,8 +640,6 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		this.maxLobCharacters = builder.maxLobCharacters;
 		this.failOnUnmappedColumns = builder.failOnUnmappedColumns;
 		this.detachLobValues = builder.detachLobValues;
-		this.schemaSignatureByResultSetMetaData = new WeakHashMap<>();
-		this.schemaSignatureByResultSetMetaDataLock = new ReentrantLock();
 	}
 
 	@NonNull
@@ -738,6 +722,12 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		Throwable mappingFailure = null;
 		try {
 			int columnCount = resultSetMetaData.getColumnCount();
+			// Xerial can report a different storage class on each row. Keep the native metadata fast path
+			// through pools that forward it, and leave application-defined metadata accessors alone.
+			StatementExecution execution = getPlanCachingEnabled() && statementContext.getDatabaseDialect() instanceof SqliteDialect
+					&& resultSetMetaData.getClass().getName().equals("org.sqlite.jdbc4.JDBC4ResultSet")
+					? JdbcCallbackContext.currentForRows(statementContext, resultSet) : null;
+			SqliteMapColumn[] columns = execution == null ? null : execution.sqliteMapColumns(columnCount);
 			Map<String, Object> row = new LinkedHashMap<>(columnCount);
 			Map<String, String> normalizedLabelsToRawLabels = new HashMap<>(columnCount);
 
@@ -751,12 +741,15 @@ class DefaultResultSetMapper implements ResultSetMapper {
 							"Duplicate column label '%s' (normalized from '%s' and '%s'); use column aliases to disambiguate.",
 							label, previousRawLabel, rawLabel));
 
-				Object columnValue = extractColumnValue(resultSetMetaData, statementContext, resultSet, i, resources).orElse(null);
+				SqliteMapColumn column = columns == null ? null : sqliteMapColumn(columns, resultSetMetaData, statementContext, i);
+				Object columnValue = column == null
+						? extractColumnValue(resultSetMetaData, statementContext, resultSet, i, resources).orElse(null)
+						: readColumn(column.reader(), resultSet, statementContext, i, resources);
 
 				// Apply dialect normalization before restricting JDBC handles returned as column values.
 				if (columnValue != null)
 					columnValue = resources.mappedValue(resources.nativeValue(columnValue, statementContext.getDatabaseDialect(),
-							resultSetMetaData.getColumnType(i), "column '" + rawLabel + "'"));
+							column == null ? resultSetMetaData.getColumnType(i) : column.jdbcType(), "column '" + rawLabel + "'"));
 
 				row.put(label, columnValue);
 			}
@@ -920,112 +913,15 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		requireNonNull(resultSet);
 		requireNonNull(resultSetMetaData);
 
-		DatabaseDialect dialect = statementContext.getDatabaseDialect();
-		Object memo = statementContext.schemaSignatureMemo();
-		if (memo instanceof SchemaSignatureMemo signatureMemo && signatureMemo.matches(this, resultSet, dialect)) {
-			clearExpiredResultSetSignaturesIfNeeded();
-			return signatureMemo.signature;
-		}
-
-		ReentrantLock lock = getSchemaSignatureByResultSetMetaDataLock();
-		String signature;
-		lock.lock();
-		try {
-			clearExpiredResultSetSignatures();
-			this.schemaSignatureLookup.set(resultSet);
-			Map<WeakIdentityKey<DatabaseDialect>, String> signatures = this.schemaSignaturesByResultSet.get(this.schemaSignatureLookup);
-			this.schemaSignatureLookup.set(dialect);
-			signature = signatures == null ? null : signatures.get(this.schemaSignatureLookup);
-			// Pruning on a miss keeps expired dialect entries bounded without allocating an iterator for every row.
-			if (signature == null && signatures != null) signatures.keySet().removeIf(key -> key.refersTo(null));
-		} finally {
-			this.schemaSignatureLookup.clear();
-			lock.unlock();
-		}
-
-		if (signature == null) {
-			signature = schemaSignatureFor(statementContext, resultSetMetaData);
-			lock.lock();
-			try {
-				clearExpiredResultSetSignatures();
-				this.schemaSignatureLookup.set(resultSet);
-				Map<WeakIdentityKey<DatabaseDialect>, String> signatures = this.schemaSignaturesByResultSet.get(this.schemaSignatureLookup);
-				if (signatures == null) {
-					signatures = new HashMap<>();
-					this.schemaSignaturesByResultSet.put(new WeakIdentityKey<>(resultSet, this.schemaSignatureResultSets), signatures);
-				}
-				this.schemaSignatureLookup.set(dialect);
-				String existing = signatures.get(this.schemaSignatureLookup);
-				if (existing == null) signatures.put(new WeakIdentityKey<>(dialect, null), signature);
-				else signature = existing;
-			} finally {
-				this.schemaSignatureLookup.clear();
-				lock.unlock();
-			}
-		}
-		// Publish only weak execution identities after leaving the shared cache lock. Concurrent manual reuse of a
-		// context can replace this hint, but each reader verifies all three identities before using its immutable value.
-		statementContext.schemaSignatureMemo(new SchemaSignatureMemo(this, resultSet, dialect, signature));
-		return signature;
-	}
-
-	private void clearExpiredResultSetSignaturesIfNeeded() {
-		Reference<? extends ResultSet> expired = this.schemaSignatureResultSets.poll();
-		if (expired == null) return;
-		ReentrantLock lock = getSchemaSignatureByResultSetMetaDataLock();
-		lock.lock();
-		try {
-			this.schemaSignaturesByResultSet.remove(expired);
-			clearExpiredResultSetSignatures();
-		} finally {
-			lock.unlock();
-		}
-	}
-
-	private void clearExpiredResultSetSignatures() {
-		Reference<? extends ResultSet> expired;
-		while ((expired = this.schemaSignatureResultSets.poll()) != null)
-			this.schemaSignaturesByResultSet.remove(expired);
+		// Drivers may reuse a cursor and its metadata for a different SQL statement. Only the execution
+		// that stepped this cursor can tell us its signature is still current.
+		StatementExecution execution = JdbcCallbackContext.currentForRows(statementContext, resultSet);
+		return execution == null ? schemaSignatureFor(statementContext, resultSetMetaData)
+				: execution.schemaSignatureFor(this, statementContext, resultSetMetaData);
 	}
 
 	@NonNull
 	protected String schemaSignatureFor(@NonNull StatementContext<?> statementContext,
-																			@NonNull ResultSetMetaData resultSetMetaData) throws SQLException {
-		requireNonNull(statementContext);
-		requireNonNull(resultSetMetaData);
-
-		ReentrantLock lock = getSchemaSignatureByResultSetMetaDataLock();
-		lock.lock();
-
-		try {
-			Map<DatabaseDialect, String> signatures = getSchemaSignatureByResultSetMetaData().get(resultSetMetaData);
-			String signature = signatures == null ? null : signatures.get(statementContext.getDatabaseDialect());
-			if (signature != null)
-				return signature;
-		} finally {
-			lock.unlock();
-		}
-
-		String signature = buildSchemaSignature(statementContext, resultSetMetaData);
-
-		lock.lock();
-
-		try {
-			Map<DatabaseDialect, String> signatures = getSchemaSignatureByResultSetMetaData().computeIfAbsent(resultSetMetaData, ignored -> new WeakHashMap<>());
-			String existingSignature = signatures.get(statementContext.getDatabaseDialect());
-			if (existingSignature != null)
-				return existingSignature;
-
-			signatures.put(statementContext.getDatabaseDialect(), signature);
-		} finally {
-			lock.unlock();
-		}
-
-		return signature;
-	}
-
-	@NonNull
-	private String buildSchemaSignature(@NonNull StatementContext<?> statementContext,
 																			@NonNull ResultSetMetaData resultSetMetaData) throws SQLException {
 		requireNonNull(statementContext);
 		requireNonNull(resultSetMetaData);
@@ -1037,9 +933,19 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		for (int i = 1; i <= cols; i++) {
 			String labelNorm = normalizeColumnLabel(resultSetMetaData.getColumnLabel(i));
 			int jdbcType = resultSetMetaData.getColumnType(i);
-			boolean tsTz = databaseDialect.isTimestampWithTimeZone(resultSetMetaData, i);
-			boolean timeTz = TemporalReaders.isTimeWithTimeZone(resultSetMetaData, i);
-			String typeName = Objects.toString(resultSetMetaData.getColumnTypeName(i), "").toUpperCase(Locale.ROOT);
+			boolean tsTz, timeTz;
+			String typeName;
+			if (databaseDialect instanceof SqliteDialect) {
+				// SQLite's zone classifiers depend only on these two live facts. Its driver recomputes
+				// them from the current row on each call, including parsing the column declaration.
+				typeName = Objects.toString(resultSetMetaData.getColumnTypeName(i), "").toUpperCase(Locale.ROOT);
+				tsTz = jdbcType == Types.TIMESTAMP_WITH_TIMEZONE || GenericDialect.isTimestampWithTimeZoneName(typeName);
+				timeTz = jdbcType == Types.TIME_WITH_TIMEZONE || TemporalReaders.isTimeWithTimeZoneName(typeName);
+			} else {
+				tsTz = databaseDialect.isTimestampWithTimeZone(resultSetMetaData, i);
+				timeTz = TemporalReaders.isTimeWithTimeZone(resultSetMetaData, i);
+				typeName = Objects.toString(resultSetMetaData.getColumnTypeName(i), "").toUpperCase(Locale.ROOT);
+			}
 			sig.append('|').append(labelNorm.length()).append(':').append(labelNorm)
 					.append(':').append(jdbcType)
 					.append(':').append(tsTz ? 'T' : 't')
@@ -1487,19 +1393,44 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		};
 	}
 
+	// Reader selection depends on both the JDBC type and the type name (for example TIMESTAMPTZ).
+	// Only metadata is cached. LOB limits, JDBC value lifetimes and conversions still apply to every value.
+	record SqliteMapColumn(int jdbcType, @Nullable String typeName, ColumnReader reader) {}
+
+	private SqliteMapColumn sqliteMapColumn(SqliteMapColumn[] columns, ResultSetMetaData metadata,
+			StatementContext<?> context, int index) throws SQLException {
+		int jdbcType = metadata.getColumnType(index);
+		String typeName = metadata.getColumnTypeName(index);
+		SqliteMapColumn column = columns[index - 1];
+		if (column == null || column.jdbcType() != jdbcType || !Objects.equals(column.typeName(), typeName)) {
+			String normalized = Objects.toString(typeName, "").toUpperCase(Locale.ROOT);
+			column = new SqliteMapColumn(jdbcType, typeName, columnReaderFor(metadata, context, index, jdbcType, normalized));
+			columns[index - 1] = column;
+		}
+		return column;
+	}
+
 	private ColumnReader columnReaderFor(ResultSetMetaData metadata, StatementContext<?> context, int column) throws SQLException {
-		int jdbcType = metadata.getColumnType(column);
+		return columnReaderFor(metadata, context, column, metadata.getColumnType(column), null);
+	}
+
+	private ColumnReader columnReaderFor(ResultSetMetaData metadata, StatementContext<?> context, int column,
+			int jdbcType, @Nullable String sqliteTypeName) throws SQLException {
 		// An array type name can itself contain "TIMESTAMP WITH TIME ZONE".
 		if (jdbcType == Types.ARRAY || jdbcType == Types.STRUCT)
 			return (r, c, i) -> r.getObject(i);
-		if (context.getDatabaseDialect().isTimestampWithTimeZone(metadata, column))
+		boolean timestampWithZone = sqliteTypeName == null ? context.getDatabaseDialect().isTimestampWithTimeZone(metadata, column)
+				: jdbcType == Types.TIMESTAMP_WITH_TIMEZONE || GenericDialect.isTimestampWithTimeZoneName(sqliteTypeName);
+		if (timestampWithZone)
 			return (r, c, i) -> TemporalReaders.asOffsetDateTime(r, i, c, true);
 		if (jdbcType == Types.TIMESTAMP)
 			return (r, c, i) -> c.getDatabaseDialect() instanceof SqliteDialect
 					? TemporalReaders.readSqliteTimestamp(r, c, i) : TemporalReaders.asLocalDateTime(r, i, c, false);
 		if (jdbcType == Types.DATE)
 			return (r, c, i) -> TemporalReaders.asLocalDate(r, i, c);
-		if (TemporalReaders.isTimeWithTimeZone(metadata, column))
+		boolean timeWithZone = sqliteTypeName == null ? TemporalReaders.isTimeWithTimeZone(metadata, column)
+				: jdbcType == Types.TIME_WITH_TIMEZONE || TemporalReaders.isTimeWithTimeZoneName(sqliteTypeName);
+		if (timeWithZone)
 			return (r, c, i) -> TemporalReaders.asOffsetTime(r, i, c, true);
 		if (jdbcType == Types.TIME)
 			return (r, c, i) -> TemporalReaders.asLocalTime(r, i);
@@ -3930,70 +3861,6 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		}
 	}
 
-	/** One execution's hint never owns the mapper, cursor or dialect it describes. */
-	private static final class SchemaSignatureMemo {
-		private final WeakReference<DefaultResultSetMapper> mapper;
-		private final WeakReference<ResultSet> resultSet;
-		private final WeakReference<DatabaseDialect> dialect;
-		private final String signature;
-
-		SchemaSignatureMemo(DefaultResultSetMapper mapper, ResultSet resultSet, DatabaseDialect dialect, String signature) {
-			this.mapper = new WeakReference<>(mapper);
-			this.resultSet = new WeakReference<>(resultSet);
-			this.dialect = new WeakReference<>(dialect);
-			this.signature = signature;
-		}
-
-		boolean matches(DefaultResultSetMapper mapper, ResultSet resultSet, DatabaseDialect dialect) {
-			return this.mapper.refersTo(mapper) && this.resultSet.refersTo(resultSet) && this.dialect.refersTo(dialect);
-		}
-	}
-
-	private interface IdentityKey {
-		@Nullable Object referent();
-	}
-
-	/** Cache lookups never invoke driver/dialect equals or hashCode, nor retain them through cache values. */
-	private static final class WeakIdentityKey<T> extends WeakReference<T> implements IdentityKey {
-		private final int hash;
-
-		WeakIdentityKey(T referent, @Nullable ReferenceQueue<? super T> queue) {
-			super(referent, queue);
-			this.hash = System.identityHashCode(referent);
-		}
-
-		@Override public int hashCode() { return this.hash; }
-		@Override public @Nullable Object referent() { return get(); }
-
-		@Override public boolean equals(@Nullable Object other) {
-			if (this == other) return true;
-			T referent = get();
-			return referent != null && other instanceof IdentityKey key && referent == key.referent();
-		}
-	}
-
-	/** Lock-confined, reusable search state; stored cache keys always remain weak references. */
-	private static final class LookupIdentityKey implements IdentityKey {
-		@Nullable private Object referent;
-		private int hash;
-
-		void set(Object referent) {
-			this.referent = referent;
-			this.hash = System.identityHashCode(referent);
-		}
-
-		void clear() {
-			this.referent = null;
-			this.hash = 0;
-		}
-
-		@Override public @Nullable Object referent() { return this.referent; }
-		@Override public int hashCode() { return this.hash; }
-		@Override public boolean equals(@Nullable Object other) {
-			return this == other || this.referent != null && other instanceof IdentityKey key && this.referent == key.referent();
-		}
-	}
-
 	private record RowTypeMetadata(boolean isRecord, Map<String, TargetType> propertyTargetTypes,
 			Map<String, Integer> recordIndexByProp, RecordComponent[] recordComponents,
 			Map<String, MethodHandle> setterByProp, Map<String, List<String>> propertiesByLabel) {}
@@ -4217,15 +4084,5 @@ class DefaultResultSetMapper implements ResultSetMapper {
 	protected Map<@NonNull String, @NonNull RowPlan<?>> getRowPlanningCacheForResultClass(@NonNull Class<?> resultClass) {
 		requireNonNull(resultClass);
 		return this.rowPlanningCacheByResultClass.get(resultClass);
-	}
-
-	@NonNull
-	protected Map<ResultSetMetaData, Map<DatabaseDialect, String>> getSchemaSignatureByResultSetMetaData() {
-		return this.schemaSignatureByResultSetMetaData;
-	}
-
-	@NonNull
-	protected ReentrantLock getSchemaSignatureByResultSetMetaDataLock() {
-		return this.schemaSignatureByResultSetMetaDataLock;
 	}
 }

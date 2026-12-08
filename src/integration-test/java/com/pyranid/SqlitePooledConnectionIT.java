@@ -463,50 +463,63 @@ class SqlitePooledConnectionIT {
 		// while Pyranid's listener is the only one, at begin and at the commit, and the transaction used no unguarded handle.
 		for (var shape : List.of("alone", "harmless peer", "peer gone before the commit", "peer added in the transaction",
 				"peer failure through the guarded handle", "unguarded handle")) {
-			var options = new Options().driver(settings -> settings.enforceForeignKeys(true));
-			try (var fixture = new Fixture(directory.resolve(shape.replace(' ', '-')), options)) {
-				var database = fixture.database;
-				var driver = fixture.physical.get(0);
-				// Registered before Pyranid's listener is installed.
-				var peer = switch (shape) {
-					case "harmless peer" -> new PeerListener(driver, false);
-					case "peer gone before the commit" -> new PeerListener(driver, true);
-					default -> null;
-				};
-				if (peer != null) driver.addCommitListener(peer);
-				boolean hidden = shape.startsWith("peer");
-				var outcome = database.transactionWithOutcome(() -> {
-					database.query("INSERT INTO entries VALUES (2)").execute();
-					switch (shape) {
-						// SQLite's report of the duplicate replaces the peer's failure, so the guarded handle sees a SQLException.
-						case "peer gone before the commit" -> assertInstanceOf(SQLiteException.class,
-								hideCommit(database, peer, "COMMIT; BEGIN; INSERT INTO entries VALUES (1)").getCause(), shape);
-						case "peer added in the transaction" -> {
-							var added = new PeerListener(driver, false);
-							driver.addCommitListener(added);
-							assertInstanceOf(SQLiteException.class,
-									hideCommit(database, added, "COMMIT; BEGIN; INSERT INTO entries VALUES (1)").getCause(), shape);
-						}
-						case "peer failure through the guarded handle" -> {
-							var added = new PeerListener(driver, true);
-							driver.addCommitListener(added);
-							assertInstanceOf(IllegalStateException.class, hideCommit(database, added, "COMMIT; BEGIN").getCause(), shape);
-						}
-						case "unguarded handle" -> database.useRawConnection(SQLiteConnection.class, connection -> Optional.empty());
-						default -> {}
-					}
-					database.query("INSERT INTO refs VALUES (99)").execute();
-				});
-				var failure = assertInstanceOf(DatabaseException.class, outcome.getFailure().orElseThrow(), shape);
+			assertEarlyCommitOutcome(directory, shape, ListenerOrder.PEER_FIRST);
+		}
+	}
+
+	@Test
+	void earlyCommitThatPyranidSeesBeforeAPeerThrowsRefusesFurtherWork(@TempDir Path directory) throws Exception {
+		for (var shape : List.of("peer gone before the commit", "peer added in the transaction", "peer failure through the guarded handle")) {
+			assertEarlyCommitOutcome(directory, shape, ListenerOrder.PYRANID_FIRST);
+		}
+	}
+
+	private static void assertEarlyCommitOutcome(Path directory, String shape, ListenerOrder order) throws Exception {
+		var options = new Options().driver(settings -> settings.enforceForeignKeys(true));
+		try (var fixture = new Fixture(directory.resolve(shape.replace(' ', '-')), options)) {
+			var database = fixture.database;
+			var driver = fixture.physical.get(0);
+			boolean earlyCommit = shape.startsWith("peer");
+			boolean observed = earlyCommit && order == ListenerOrder.PYRANID_FIRST;
+			boolean guardedFailure = shape.equals("peer failure through the guarded handle");
+			boolean preinstalled = shape.equals("harmless peer") || shape.equals("peer gone before the commit");
+			var peer = new PeerListener(driver, shape.equals("peer gone before the commit") || guardedFailure);
+			if (preinstalled) driver.addCommitListener(peer);
+			var outcome = database.transactionWithOutcome(() -> {
+				database.query("INSERT INTO entries VALUES (2)").execute();
+				if (earlyCommit) {
+					if (!preinstalled) driver.addCommitListener(peer);
+					order.dispatchNext(driver, options.faults.pyranidListener.get(), peer);
+					// A duplicate in the same SQL text replaces the peer's failure with a SQLiteException.
+					var failure = commitWithThrowingPeer(database, peer,
+							guardedFailure ? "COMMIT; BEGIN" : "COMMIT; BEGIN; INSERT INTO entries VALUES (1)");
+					if (guardedFailure) assertInstanceOf(IllegalStateException.class, failure.getCause(), shape);
+					else assertInstanceOf(SQLiteException.class, failure.getCause(), shape);
+				} else if (shape.equals("unguarded handle")) {
+					database.useRawConnection(SQLiteConnection.class, connection -> Optional.empty());
+				}
+				var insert = database.query("INSERT INTO refs VALUES (99)");
+				if (observed) {
+					var refusal = assertThrows(DatabaseException.class, insert::execute, shape);
+					assertEquals("SQLite committed the transaction before completion", refusal.getMessage(), shape);
+				} else {
+					assertEquals(1L, insert.execute(), shape);
+				}
+			});
+			var failure = assertInstanceOf(DatabaseException.class, outcome.getFailure().orElseThrow(), shape);
+			if (observed) {
+				assertEquals("SQLite committed the transaction before completion", failure.getMessage(), shape);
+				assertEquals(List.of("rollback"), options.completions, shape);
+			} else {
 				assertEquals("Unable to commit transaction", failure.getMessage(), shape);
 				assertEquals(SQLiteErrorCode.SQLITE_CONSTRAINT_FOREIGNKEY,
 						assertInstanceOf(SQLiteException.class, failure.getCause()).getResultCode(), shape);
-				assertEquals(shape.equals("alone") ? TransactionResult.ROLLED_BACK : TransactionResult.IN_DOUBT, outcome.getResult(), shape);
-				assertEquals(hidden ? List.of(1, 2) : List.of(1), fixture.durableIds(), shape);
 				assertEquals(List.of("commit failed", "rollback"), options.completions, shape);
-				fixture.assertPooledConnectionIdle(true);
-				fixture.assertNextTransactionsAreAtomic(shape);
 			}
+			assertEquals(shape.equals("alone") ? TransactionResult.ROLLED_BACK : TransactionResult.IN_DOUBT, outcome.getResult(), shape);
+			assertEquals(earlyCommit ? List.of(1, 2) : List.of(1), fixture.durableIds(), shape);
+			fixture.assertPooledConnectionIdle(true);
+			fixture.assertNextTransactionsAreAtomic(shape);
 		}
 	}
 
@@ -524,8 +537,9 @@ class SqlitePooledConnectionIT {
 			});
 			try (var fixture = new Fixture(directory.resolve(shape.replace(' ', '-')), options)) {
 				var database = fixture.database;
-				var peer = new PeerListener(fixture.physical.get(0), true);
-				fixture.physical.get(0).addCommitListener(peer);
+				var driver = fixture.physical.get(0);
+				var peer = new PeerListener(driver, true);
+				driver.addCommitListener(peer);
 				var attempts = new AtomicInteger();
 				var failure = assertThrows(DatabaseException.class, () -> database.transactionWithRetry(
 						RetryPolicy.ofMaxAttempts(2, RetryPolicy.Backoff.fixed(Duration.ZERO), retried -> true), () -> {
@@ -539,13 +553,13 @@ class SqlitePooledConnectionIT {
 									}
 									return Optional.empty();
 								});
-								peer.armed.set(true);
-								database.query("SELECT count(*) FROM entries").fetchObject(Long.class);
 							} else {
 								database.query("INSERT INTO entries VALUES (2)").execute();
-								peer.armed.set(true);
-								database.query("COMMIT").execute();
 							}
+							ListenerOrder.PEER_FIRST.dispatchNext(driver, options.faults.pyranidListener.get(), peer);
+							peer.armed.set(true);
+							if (upgrade) database.query("SELECT count(*) FROM entries").fetchObject(Long.class);
+							else database.query("COMMIT").execute();
 						}));
 				assertFalse(peer.armed.get(), shape);
 				assertTrue(failure.isTransactionOutcomeIndeterminate(), shape);
@@ -568,20 +582,20 @@ class SqlitePooledConnectionIT {
 				var database = fixture.database;
 				var driver = fixture.physical.get(0);
 				var hideRollback = new AtomicBoolean();
-				driver.addCommitListener(new SQLiteCommitListener() {
-					@Override public int hashCode() { return 0; }
-
+				var peer = new SQLiteCommitListener() {
 					@Override public void onCommit() {}
 
 					@Override public void onRollback() {
 						if (hideRollback.getAndSet(false)) throw new IllegalStateException("peer rollback listener failed");
 					}
-				});
+				};
+				driver.addCommitListener(peer);
 				options.faults.replaceNextCommit.set((connection, pyranidListener) -> {
 					pyranidListener.onCommit();
 					switch (shape) {
 						case "rolled back" -> connection.getDatabase()._exec("rollback;");
 						case "rolled back unseen" -> {
+							ListenerOrder.PEER_FIRST.dispatchNext(driver, pyranidListener, peer);
 							hideRollback.set(true);
 							assertThrows(IllegalStateException.class, () -> connection.getDatabase()._exec("rollback;"));
 							assertFalse(hideRollback.get());
@@ -1421,7 +1435,7 @@ class SqlitePooledConnectionIT {
 	}
 
 	/** Sends SQL text through the guarded handle while the peer throws at the commit in it, and returns the failure. */
-	private static DatabaseException hideCommit(Database database, PeerListener peer, String sql) {
+	private static DatabaseException commitWithThrowingPeer(Database database, PeerListener peer, String sql) {
 		peer.armed.set(true);
 		var failure = assertThrows(DatabaseException.class, () -> database.useRawConnection(connection -> {
 			try (var statement = connection.createStatement()) {
@@ -1473,10 +1487,35 @@ class SqlitePooledConnectionIT {
 		void commit(JDBC4Connection connection, SQLiteCommitListener pyranidListener) throws SQLException;
 	}
 
-	/**
-	 * A commit listener that Xerial calls before Pyranid's: Xerial dispatches from a snapshot of a HashSet, and this one hashes
-	 * to its first bucket. When armed, it throws at the next commit, as a faulty listener can, and can first remove itself.
-	 */
+	private enum ListenerOrder {
+		PEER_FIRST, PYRANID_FIRST;
+
+		/**
+		 * Xerial calls its listeners from an unordered snapshot. Let SQLite fire the next native event through one listener,
+		 * then restore the two real registrations before dispatch, so a peer can still remove itself during its callback.
+		 */
+		void dispatchNext(SQLiteConnection driver, SQLiteCommitListener pyranid, SQLiteCommitListener peer) {
+			var first = this == PEER_FIRST ? peer : pyranid;
+			var second = this == PEER_FIRST ? pyranid : peer;
+			driver.removeCommitListener(pyranid);
+			driver.removeCommitListener(peer);
+			driver.addCommitListener(new SQLiteCommitListener() {
+				private void dispatch(Consumer<SQLiteCommitListener> notify) {
+					driver.removeCommitListener(this);
+					driver.addCommitListener(pyranid);
+					driver.addCommitListener(peer);
+					notify.accept(first);
+					notify.accept(second);
+				}
+
+				@Override public void onCommit() { dispatch(SQLiteCommitListener::onCommit); }
+
+				@Override public void onRollback() { dispatch(SQLiteCommitListener::onRollback); }
+			});
+		}
+	}
+
+	/** When armed, throws at the next commit, optionally removing itself first. */
 	private static final class PeerListener implements SQLiteCommitListener {
 		private final SQLiteConnection owner;
 		private final boolean removeItself;
@@ -1486,10 +1525,6 @@ class SqlitePooledConnectionIT {
 			this.owner = owner;
 			this.removeItself = removeItself;
 		}
-
-		@Override public int hashCode() { return 0; }
-
-		@Override public boolean equals(Object other) { return this == other; }
 
 		@Override public void onCommit() {
 			if (!this.armed.getAndSet(false)) return;

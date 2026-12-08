@@ -60,6 +60,20 @@ class PostgreSqlLexicalIT {
 	}
 
 	@Test
+	void qualifiedJsonOperatorsKeepTheirNamedOperands() {
+		var database = Database.with(source(), DatabaseType.POSTGRESQL).build();
+		String sql = "SELECT :doc::jsonb OPERATOR(pg_catalog.?) :key"
+				+ " AND :doc::jsonb OPERATOR(\"pg_catalog\".??|) ARRAY[:key]"
+				+ " AND :doc::jsonb OPERATOR(U&\"pg_\\0063atalog\".?&) ARRAY[:key]"
+				+ " AND :doc::jsonb OPERATOR(pg_catalog.@?) :path::jsonpath";
+		for (String key : List.of("answer", "missing")) {
+			assertEquals(key.equals("answer"), database.query(sql)
+					.bind("doc", "{\"answer\":42}").bind("key", key).bind("path", "$.answer")
+					.fetchObject(Boolean.class).orElseThrow());
+		}
+	}
+
+	@Test
 	void mixedNumberedParametersFailAndDollarQuotedBodiesStayOpaque() {
 		Database database = Database.with(source(), DatabaseType.POSTGRESQL).build();
 		assertThrows(IllegalArgumentException.class,

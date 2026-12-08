@@ -94,6 +94,26 @@ public class TransactionLifecycleTests {
 	}
 
 	@Test
+	public void testForeignSavepointsAreRejectedBeforeLazyConnectionAcquisition() {
+		Database db = Database.with(createInMemoryDataSource("foreign_savepoint"), DatabaseType.GENERIC).build();
+
+		db.transaction(() -> {
+			Transaction owner = db.currentTransaction().orElseThrow();
+			Savepoint savepoint = owner.createSavepoint();
+
+			db.transaction(() -> {
+				Transaction other = db.currentTransaction().orElseThrow();
+				Assertions.assertThrows(IllegalArgumentException.class, () -> other.rollback(savepoint));
+				Assertions.assertThrows(IllegalArgumentException.class, () -> other.releaseSavepoint(savepoint));
+				Assertions.assertFalse(other.hasConnection());
+				Assertions.assertFalse(other.isRollbackOnly());
+			});
+
+			owner.releaseSavepoint(savepoint);
+		});
+	}
+
+	@Test
 	public void testWaitingParticipantCannotAcquireFreshConnectionAfterTransactionCompletes() throws Exception {
 		DataSource dataSource = createInMemoryDataSource("transaction_waiting_participant_completion");
 		Database db = Database.with(dataSource, DatabaseType.GENERIC).build();

@@ -52,6 +52,34 @@ class StreamIterationAfterFailureTests {
 	private static final String STREAMED = "SELECT id FROM t ORDER BY id";
 
 	@Test
+	void transactionalParallelStreamSumsAllRowsAndClosesTheCursorOnItsOpeningThread() {
+		var fixture = new Fixture(DatabaseType.GENERIC);
+		fixture.database.query("INSERT INTO t SELECT * FROM UNNEST(SEQUENCE_ARRAY(6, 8000, 1))").execute();
+		var outcome = fixture.database.transactionWithOutcome(() -> {
+			int sum = fixture.database.query(STREAMED).fetchStream(Integer.class,
+					rows -> rows.parallel().mapToInt(Integer::intValue).sum());
+			fixture.database.query("INSERT INTO processed VALUES (:sum)").bind("sum", sum).execute();
+		});
+
+		assertEquals(TransactionResult.COMMITTED, outcome.getResult(), () -> outcome.getFailure().toString());
+		assertEquals(List.of(32_004_000), fixture.processed());
+		assertSame(Thread.currentThread(), fixture.resultOpenedBy);
+		assertSame(fixture.resultOpenedBy, fixture.resultClosedBy);
+	}
+
+	@Test
+	void transactionalCursorCannotSplitOrPrefetchRowsForAnotherThread() {
+		var fixture = new Fixture(DatabaseType.GENERIC);
+		fixture.database.transaction(() -> {
+			fixture.database.query(STREAMED).fetchStream(Integer.class, rows -> {
+				assertNull(rows.parallel().spliterator().trySplit());
+				assertEquals(0, fixture.nextCalls);
+				return null;
+			});
+		});
+	}
+
+	@Test
 	void failedFetchRefusesTheNextStepWithThatFailureAsCause() {
 		for (var type : TYPES)
 			for (boolean transactional : new boolean[]{true, false}) {
@@ -244,7 +272,7 @@ class StreamIterationAfterFailureTests {
 					Iterator<Integer> rows = stream.iterator();
 					assertTrue(rows.hasNext());
 					stream.close();
-					assertTrue(fixture.resultClosed);
+					assertNotNull(fixture.resultClosedBy);
 					assertTrue(rows.hasNext());
 					int row = rows.next();
 					assertEquals(1, row);
@@ -441,7 +469,7 @@ class StreamIterationAfterFailureTests {
 							} catch (DatabaseException failure) {
 								// The callback stops here, which it may do; the stream must already be closed.
 								caught.add(failure);
-								closedWhenCaught.add(fixture.resultClosed);
+								closedWhenCaught.add(fixture.resultClosedBy != null);
 								suspects.add(firstSuspectFailure(fixture.database));
 							}
 							return null;
@@ -488,7 +516,8 @@ class StreamIterationAfterFailureTests {
 		private int nextCalls;
 		private SQLException failure;
 		private SQLException failResultClose;
-		private boolean resultClosed;
+		private Thread resultOpenedBy;
+		private Thread resultClosedBy;
 		private int sneakyNextCall;
 		private Exception sneakyNextFailure;
 
@@ -529,6 +558,7 @@ class StreamIterationAfterFailureTests {
 		private PreparedStatement wrapStatement(PreparedStatement statement) {
 			return proxy(PreparedStatement.class, (method, args) -> {
 				Object result = invoke(statement, method, args);
+				if (result instanceof ResultSet) this.resultOpenedBy = Thread.currentThread();
 				if (result instanceof JDBCResultSet rows && this.sneakyNextFailure != null) return sneakyRows(rows);
 				return result instanceof ResultSet rows ? wrapRows(rows) : result;
 			});
@@ -546,7 +576,7 @@ class StreamIterationAfterFailureTests {
 
 				@Override
 				public void close() throws SQLException {
-					resultClosed = true;
+					resultClosedBy = Thread.currentThread();
 					SQLException closeFailure = failResultClose;
 					failResultClose = null;
 					super.close();
@@ -563,7 +593,7 @@ class StreamIterationAfterFailureTests {
 		private ResultSet wrapRows(ResultSet rows) {
 			return proxy(ResultSet.class, (method, args) -> {
 				if (method.getName().equals("next") && ++this.nextCalls == this.failNextCall) throw this.failure;
-				if (method.getName().equals("close")) this.resultClosed = true;
+				if (method.getName().equals("close")) this.resultClosedBy = Thread.currentThread();
 				if (method.getName().equals("close") && this.failResultClose != null) {
 					SQLException closeFailure = this.failResultClose;
 					this.failResultClose = null;

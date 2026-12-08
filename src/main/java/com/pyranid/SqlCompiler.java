@@ -95,6 +95,8 @@ final class SqlCompiler {
 		Character oracleQuoteClosingDelimiter = null;
 		int oracleQuoteStartIndex = -1;
 		int previousMeaningfulIndex = -1;
+		PostgresOperatorPart postgresOperatorPart = null;
+		int postgresIdentifierEnd = -1;
 
 		for (int i = 0; i < sql.length(); ) {
 			if (oracleQuoteClosingDelimiter != null) {
@@ -135,7 +137,7 @@ final class SqlCompiler {
 				sqlFragment.append(c);
 				++i;
 
-				if (c == '\n' || c == '\r')
+				if (c == '\n' || (c == '\r' && !sqlite))
 					inLineComment = false;
 
 				continue;
@@ -272,6 +274,34 @@ final class SqlCompiler {
 				blockCommentStartIndex = i - 2;
 				continue;
 			}
+
+			// In OPERATOR(schema.symbol), only the operator name may contain a literal question mark.
+			if (postgresOperatorPart != null && i > postgresIdentifierEnd && !Character.isWhitespace(c)) {
+				switch (postgresOperatorPart) {
+					case OPERAND -> {
+						if (c == '?') throw positionalParameterException(sql);
+						postgresOperatorPart = null;
+					}
+					case CLOSE -> postgresOperatorPart = c == ')' ? PostgresOperatorPart.OPERAND : null;
+					case DOT -> postgresOperatorPart = c == '.' ? PostgresOperatorPart.NAME : null;
+					case SCHEMA, NAME -> {
+						int end = postgresOperatorPart == PostgresOperatorPart.NAME ? appendPostgresQuestionMarkOperator(sql, i, sqlFragment) : i;
+						if (end > i) {
+							previousMeaningfulIndex = end - 1;
+							i = end;
+							postgresOperatorPart = PostgresOperatorPart.CLOSE;
+							continue;
+						}
+						// A function may also be named operator. Its arguments, including E'...' and dollar
+						// quotes, still go through the ordinary scanner.
+						postgresIdentifierEnd = postgresIdentifierPrefixEnd(sql, i);
+						postgresOperatorPart = postgresIdentifierEnd >= i ? PostgresOperatorPart.DOT : null;
+					}
+				}
+			}
+			if (postgres && c == '(' && sql.regionMatches(true, previousMeaningfulIndex - 7, "OPERATOR", 0, 8)
+					&& !isIdentifierContinuation(sql, previousMeaningfulIndex - 7))
+				postgresOperatorPart = PostgresOperatorPart.SCHEMA;
 
 			if ((c == 'U' || c == 'u') && !isIdentifierContinuation(sql, i)
 					&& i + 2 < sql.length() && sql.charAt(i + 1) == '&' && sql.charAt(i + 2) == '\'') {
@@ -752,6 +782,39 @@ final class SqlCompiler {
 			case '=', '<', '>', '!', '+', '-', '*', '/', '%', ',', '(' -> true;
 			default -> false;
 		};
+	}
+
+	private enum PostgresOperatorPart { SCHEMA, DOT, NAME, CLOSE, OPERAND }
+
+	private static int postgresIdentifierPrefixEnd(String sql, int start) {
+		char c = sql.charAt(start);
+		if (c == '"') return start; // The quoted-identifier scanner consumes the rest.
+		if ((c == 'u' || c == 'U') && sql.startsWith("&\"", start + 1)) return start + 2;
+		if (c != '_' && c < 0x80 && !Character.isLetter(c)) return -1;
+		int end = start;
+		while (end + 1 < sql.length() && isIdentifierContinuation(sql, end + 2))
+			++end;
+		return end;
+	}
+
+	private static int appendPostgresQuestionMarkOperator(String sql, int start, StringBuilder fragment) {
+		int end = start;
+		boolean hasQuestionMark = false;
+		while (end < sql.length() && "+-*/<>=~!@#%^&|`?".indexOf(sql.charAt(end)) >= 0
+				&& !sql.startsWith("/*", end) && !sql.startsWith("--", end)) {
+			if (sql.charAt(end++) == '?') hasQuestionMark = true;
+		}
+		if (!hasQuestionMark) return start;
+
+		for (int i = start; i < end; ++i) {
+			char c = sql.charAt(i);
+			if (c == '?') {
+				if (i + 1 < end && sql.charAt(i + 1) == '?') ++i;
+				fragment.append('?');
+			}
+			fragment.append(c);
+		}
+		return end;
 	}
 
 	private static boolean isTerminatorAfterQuestionMark(char c) {

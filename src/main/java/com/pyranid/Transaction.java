@@ -217,7 +217,7 @@ public final class Transaction {
 	 */
 	@NonNull
 	public Savepoint createSavepoint() {
-		return new ManagedSavepoint(createJdbcSavepoint());
+		return new ManagedSavepoint(id(), createJdbcSavepoint());
 	}
 
 	private Savepoint createJdbcSavepoint() {
@@ -249,14 +249,17 @@ public final class Transaction {
 	 * Rolls back to the provided transaction savepoint.
 	 * <p>
 	 * If the rollback fails, this transaction is marked rollback-only. A later successful rollback to the same savepoint
-	 * does not clear that mark. The refusal for another thread's active savepoint scope comes before any rollback is
-	 * attempted and does not mark the transaction.
+	 * does not clear that mark. If another Pyranid transaction created the savepoint or another thread owns an active
+	 * savepoint scope, this method rejects the call before rollback and leaves the rollback-only flag unchanged.
 	 *
 	 * @param savepoint the savepoint to roll back to
+	 * @throws IllegalArgumentException if a different Pyranid transaction created the savepoint
 	 * @throws IllegalStateException if this transaction has already completed or another thread owns an active savepoint scope
 	 */
 	public void rollback(@NonNull Savepoint savepoint) {
 		requireNonNull(savepoint);
+		assertNotCompleted("roll back to a savepoint");
+		Savepoint jdbcSavepoint = ManagedSavepoint.unwrapFor(savepoint, id());
 		boolean connectionLockAcquired = false;
 		boolean acquired = false;
 
@@ -266,7 +269,7 @@ public final class Transaction {
 			assertNotCompleted("roll back to a savepoint");
 			Connection connection = getConnection(true);
 			acquired = true;
-			connection.rollback(ManagedSavepoint.jdbc(savepoint));
+			connection.rollback(jdbcSavepoint);
 			clearSuspectFailure();
 			getMetricsCollectorDispatcher().didRollbackToSavepoint(this, getDatabaseType());
 		} catch (SavepointScopeConflictException e) {
@@ -295,13 +298,14 @@ public final class Transaction {
 	 * {@link #withSavepoint(ReturningTransactionalOperation)} so rollback and release cleanup are handled automatically.
 	 *
 	 * @param savepoint the savepoint to release
+	 * @throws IllegalArgumentException if a different Pyranid transaction created the savepoint
 	 * @throws IllegalStateException if this transaction has already completed or another thread owns an active savepoint scope
 	 * @since 4.1.0
 	 */
 	public void releaseSavepoint(@NonNull Savepoint savepoint) {
 		requireNonNull(savepoint);
 		assertNotCompleted("release a savepoint");
-		releaseSavepointJdbc(ManagedSavepoint.jdbc(savepoint));
+		releaseSavepointJdbc(ManagedSavepoint.unwrapFor(savepoint, id()));
 	}
 
 	/**
@@ -1707,14 +1711,22 @@ public final class Transaction {
 
 	/** Expose JDBC savepoint identifiers without giving application code the driver's implementation. */
 	private static final class ManagedSavepoint implements Savepoint {
+		private final long transactionId;
 		private final Savepoint delegate;
 
-		private ManagedSavepoint(Savepoint delegate) {
+		private ManagedSavepoint(long transactionId, Savepoint delegate) {
+			this.transactionId = transactionId;
 			this.delegate = requireNonNull(delegate);
 		}
 
-		private static Savepoint jdbc(Savepoint savepoint) {
-			return savepoint instanceof ManagedSavepoint managed ? managed.delegate : savepoint;
+		private static Savepoint unwrapFor(Savepoint savepoint, long transactionId) {
+			if (!(savepoint instanceof ManagedSavepoint managed))
+				return savepoint;
+
+			if (managed.transactionId != transactionId)
+				throw new IllegalArgumentException("Savepoint belongs to a different transaction");
+
+			return managed.delegate;
 		}
 
 		@Override

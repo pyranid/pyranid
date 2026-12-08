@@ -29,6 +29,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,11 +40,41 @@ import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class SqliteRollbackMonitorIT {
+	@Test
+	void staleRollbackCannotUndoAnotherTransactionsWork(@TempDir Path directory) {
+		assertForeignSavepointRejected(directory, Transaction::rollback);
+	}
+
+	@Test
+	void staleReleaseCannotRemoveAnotherTransactionsSavepoint(@TempDir Path directory) {
+		assertForeignSavepointRejected(directory, Transaction::releaseSavepoint);
+	}
+
+	private static void assertForeignSavepointRejected(Path directory, BiConsumer<Transaction, Savepoint> operation) {
+		var database = databaseWithShortBusyTimeout("jdbc:sqlite:" + directory.resolve("entries.db"));
+		var stale = database.transaction(() -> Optional.of(database.currentTransaction().orElseThrow().createSavepoint())).orElseThrow();
+		var outcome = database.transactionWithOutcome(() -> {
+			var transaction = database.currentTransaction().orElseThrow();
+			var current = transaction.createSavepoint();
+			// Xerial gives the first savepoint on each physical connection the same SQL name.
+			assertEquals(stale.getSavepointName(), current.getSavepointName());
+			database.query("INSERT INTO entries VALUES (1)").execute();
+			var failure = assertThrows(IllegalArgumentException.class, () -> operation.accept(transaction, stale));
+			assertTrue(failure.getMessage().contains("different transaction"), failure::getMessage);
+			transaction.releaseSavepoint(current);
+			database.query("INSERT INTO entries VALUES (2)").execute();
+		});
+		assertEquals(TransactionResult.COMMITTED, outcome.getResult());
+		assertTrue(outcome.getFailure().isEmpty());
+		assertEquals(List.of(1, 2), ids(database));
+	}
+
 	@Test
 	void unexpectedProbeDiagnosticRefusesTheWriteAndPreservesBothFailures(@TempDir Path directory) {
 		var probeFailure = new SQLException("unrelated failure preparing PRAGMA", "S1000", 1);

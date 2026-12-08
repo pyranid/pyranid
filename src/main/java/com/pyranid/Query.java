@@ -314,7 +314,8 @@ public interface Query {
 	 * within that callback. Do not escape the stream from the function.
 	 * <p>
 	 * The stream must be consumed within the scope of the transaction or connection that created it.
-	 * If the stream participates in a Pyranid transaction, it must also be closed by the thread that opened it.
+	 * Inside a Pyranid transaction, consume and close the stream on the thread that opened it. Calling
+	 * {@link Stream#parallel()} in that callback still traverses the JDBC cursor sequentially.
 	 * <p>
 	 * When fetching or mapping a row fails, or closing the cursor after the last row fails, Pyranid closes the stream
 	 * and throws that failure. The iterator's next attempt to advance the cursor throws {@link IllegalStateException}

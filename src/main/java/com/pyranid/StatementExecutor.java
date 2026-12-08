@@ -31,8 +31,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
-import java.util.Spliterator;
-import java.util.Spliterators;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -291,7 +289,7 @@ final class StatementExecutor {
 				preparedStatementCustomizer, queryFetchSizeConfigured);
 
 		try (iterator) {
-			try (Stream<@Nullable T> stream = StreamSupport.stream(Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED), false)
+			try (Stream<@Nullable T> stream = StreamSupport.stream(iterator.spliterator(), false)
 					.onClose(iterator::closeCursor)) {
 				try {
 					R result = streamFunction.apply(stream);

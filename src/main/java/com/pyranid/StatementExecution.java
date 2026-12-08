@@ -22,6 +22,7 @@ import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.IdentityHashMap;
@@ -44,6 +45,8 @@ final class StatementExecution {
 	private boolean closed;
 	private GuardedJdbcValue.@Nullable TypeMap typeMap;
 	private @Nullable ResultSet activeRows;
+	private DefaultResultSetMapper.SqliteMapColumn @Nullable [] sqliteMapColumns;
+	private @Nullable SchemaSignature schemaSignature;
 	private boolean mappedColumnsChecked;
 	private Connection connection;
 	private long heldSince;
@@ -152,10 +155,18 @@ final class StatementExecution {
 			if (this.typeMap == null) this.typeMap = GuardedJdbcValue.configuredTypeMap(this.connection);
 			if (this.activeRows != rows) {
 				this.activeRows = rows;
+				this.sqliteMapColumns = null;
+				this.schemaSignature = null;
 				this.mappedColumnsChecked = false;
 			}
 		}
 		return hasRow;
+	}
+
+	DefaultResultSetMapper.SqliteMapColumn[] sqliteMapColumns(int columnCount) {
+		if (this.sqliteMapColumns == null || this.sqliteMapColumns.length != columnCount)
+			this.sqliteMapColumns = new DefaultResultSetMapper.SqliteMapColumn[columnCount];
+		return this.sqliteMapColumns;
 	}
 
 	void checkMappedColumns(ResultSet rows) throws SQLException {
@@ -164,6 +175,19 @@ final class StatementExecution {
 			GuardedJdbcValue.checkTypeMappedColumns(rows, types);
 			this.mappedColumnsChecked = true;
 		}
+	}
+
+	boolean ownsRows(StatementContext<?> context, ResultSet rows) {
+		return this.activeRows == rows && this.context.getDatabaseDialect() == context.getDatabaseDialect();
+	}
+
+	private record SchemaSignature(DefaultResultSetMapper mapper, String value) {}
+
+	String schemaSignatureFor(DefaultResultSetMapper mapper, StatementContext<?> context, ResultSetMetaData metadata)
+			throws SQLException {
+		if (this.schemaSignature == null || this.schemaSignature.mapper() != mapper)
+			this.schemaSignature = new SchemaSignature(mapper, mapper.schemaSignatureFor(context, metadata));
+		return this.schemaSignature.value();
 	}
 
 	/** Built-in mapping reads array elements without a type map argument, so the connection's map would apply. */
@@ -268,6 +292,8 @@ final class StatementExecution {
 		assertCloseThread();
 		this.closed = true;
 		this.activeRows = null;
+		this.sqliteMapColumns = null;
+		this.schemaSignature = null;
 		try {
 			if (this.connection != null && this.transaction.isEmpty()) {
 				Duration held = since(this.heldSince);

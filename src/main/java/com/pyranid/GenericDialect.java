@@ -355,7 +355,11 @@ class GenericDialect implements DatabaseDialect {
 		if (typeName == null)
 			return false;
 
-		String normalizedTypeName = typeName.trim().toUpperCase(Locale.ROOT);
+		return isTimestampWithTimeZoneName(typeName.toUpperCase(Locale.ROOT));
+	}
+
+	static boolean isTimestampWithTimeZoneName(String normalizedTypeName) {
+		normalizedTypeName = normalizedTypeName.trim();
 		// Container declarations can contain zoned timestamp names without being timestamps.
 		return normalizedTypeName.equals("TIMESTAMPTZ")
 				|| normalizedTypeName.startsWith("TIMESTAMP")

@@ -30,6 +30,7 @@ All notable changes to Pyranid will be documented in this file.
 ### Changed
 
 - The default `InstanceProvider` caches each record type's canonical constructor across rows.
+- When fetching SQLite rows as maps, the default mapper reuses column readers within a query and checks each row's JDBC type and type name before reuse.
 - Mapped JDBC views preserve driver text, so pgjdbc can bind a mapped array on plain JDBC or a typed raw connection. Ordinary `RowId` values retain their native representation. When a mapped value does not fit a property, its diagnostic identifies the JDBC view and the driver class. [Upgrade notes](COMPATIBILITY.md#behavior-changes-in-4100)
 - Guarded JDBC access now covers statement customization, binding, row and column mapping, and database metadata reads, including nested JDBC objects. Built-in mapping rejects live cursor results. Use a row mapper to read them within the callback. When a connection type map maps a name to a `SQLData` class or an Oracle factory, built-in mapping and guarded callbacks refuse values the driver might convert with it, such as structured, distinct and `REF` columns, columns whose type name matches a map key, and elements of SQL arrays of those types. A returned `java.sql.Array` is also refused if its elements are arrays. Read them through a typed raw connection, for example `useRawConnection(OracleConnection.class, callback)`. [Upgrade notes](COMPATIBILITY.md#behavior-changes-in-4100)
 - `useRawConnection(Connection.class, callback)` now supplies the same guarded JDBC handle as `useRawConnection(callback)`. To obtain an unguarded driver connection, pass the driver-specific connection type explicitly. [Upgrade notes](COMPATIBILITY.md#behavior-changes-in-4100)
@@ -43,6 +44,10 @@ All notable changes to Pyranid will be documented in this file.
 
 ### Fixed
 
+- Calling `parallel()` on the stream supplied to a transactional `fetchStream` callback keeps JDBC cursor traversal on the opening thread. Previously, a worker could exhaust the cursor and cause the transaction to roll back.
+- SQLite line comments now extend through a bare carriage return to the next line feed or end of input. PostgreSQL queries can use qualified JSON operators such as `OPERATOR(pg_catalog.?)` with named parameters.
+- Rolling back to or releasing a savepoint created by a different Pyranid transaction now throws `IllegalArgumentException` before reaching JDBC. On SQLite, a matching savepoint name could previously undo writes or release a savepoint in the current transaction.
+- Direct calls to the default `ResultSetMapper.map(...)` now check the current schema for each record or bean row. Previously, SQLite could reuse the same cursor for a second query with reordered columns and silently assign values to the wrong properties. Managed queries reuse the schema within each execution.
 - If the driver throws while closing a guarded statement created in a raw JDBC or metadata callback, a later `close()` on the same view reports the earlier failure. Pyranid calls the driver's `close()` only once because the driver may already have recycled the statement.
 - Mapping materialized SQL arrays with plain element types, such as PostgreSQL integer arrays, skips per-element JDBC checks and temporary identity tables. Plain scalar elements in typed list and array mappings also skip the callback-context lookup.
 - Standalone PostgreSQL cursor transactions wait for the stream callback and close handlers to succeed before committing, including when the callback consumes the entire result.

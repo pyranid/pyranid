@@ -166,6 +166,38 @@ class SqlCompilerDialectTests {
 	}
 
 	@Test
+	void postgresQualifiedOperatorNamesEscapeQuestionMarksWithoutConsumingBindings() {
+		var compact = SqlCompiler.parseNamedParameterSql("SELECT :doc::jsonb OPERATOR(pg_catalog.?) :key", DatabaseType.POSTGRESQL);
+		assertEquals(List.of("doc", "key"), compact.parameterNames);
+		assertEquals(List.of("SELECT ", "::jsonb OPERATOR(pg_catalog.??) ", ""), compact.sqlFragments);
+		for (String operator : List.of("?", "?|", "?&", "@?", "??", "@??")) {
+			String sql = "SELECT :doc oPeRaToR /* ( */ ( \"schema\"\".name\" /* ? */ . -- ?\n "
+					+ operator + " /* ) */ ) :rhs";
+			var parsed = SqlCompiler.parseNamedParameterSql(sql, DatabaseType.POSTGRESQL);
+			assertEquals(List.of("doc", "rhs"), parsed.parameterNames);
+			String escaped = operator.contains("??") ? operator : operator.replace("?", "??");
+			assertEquals(List.of("SELECT ", " oPeRaToR /* ( */ ( \"schema\"\".name\" /* ? */ . -- ?\n "
+					+ escaped + " /* ) */ ) ", ""), parsed.sqlFragments);
+		}
+		for (String sql : List.of("SELECT data OPERATOR(pg_catalog.?) ?", "SELECT data OPERATOR(pg_catalog.?) ?::text",
+				"SELECT data OPERATOR(pg_catalog.?) /* RHS */ ? + 1", "SELECT fn(pg_catalog.?), :x",
+				"SELECT someoperator(pg_catalog.?), :x", "SELECT operator(pg_catalog.abs(?)), :x",
+				"SELECT app.operator(?), :x", "SELECT operator(1. + ?), :x", "SELECT \"OPERATOR\"(pg_catalog.?), :x")) {
+			assertThrows(IllegalArgumentException.class, () -> SqlCompiler.parseNamedParameterSql(sql, DatabaseType.POSTGRESQL), sql);
+		}
+		assertThrows(IllegalArgumentException.class, () ->
+				SqlCompiler.parseNamedParameterSql("SELECT data OPERATOR(pg_catalog.?) :key", DatabaseType.GENERIC));
+		assertEquals(List.of("SELECT app.operator(t.*) ?? ", " FROM t"),
+				SqlCompiler.parseNamedParameterSql("SELECT app.operator(t.*) ? :key FROM t", DatabaseType.POSTGRESQL).sqlFragments);
+		for (String literal : List.of("E'it\\'s :ignored ?'", "$tag$:ignored ?$tag$", "U&'d\\0061t:ignored ?'")) {
+			String sql = "SELECT app.operator(" + literal + "), :value";
+			var parsed = SqlCompiler.parseNamedParameterSql(sql, DatabaseType.POSTGRESQL);
+			assertEquals(List.of("value"), parsed.parameterNames);
+			assertEquals(List.of(sql.substring(0, sql.indexOf(":value")), ""), parsed.sqlFragments);
+		}
+	}
+
+	@Test
 	void preEscapedArrayOperatorsStillAcceptNamedParametersSpelledLikeKeywords() {
 		Capture capture = new Capture();
 		Database database = Database.with(capture.source(), DatabaseType.POSTGRESQL).build();

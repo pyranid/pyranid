@@ -31,7 +31,6 @@ import java.sql.Types;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.util.Locale;
-import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.lang.String.format;
@@ -310,15 +309,7 @@ public class RowPlanningCacheTests {
 	}
 
 	@Test
-	public void testSchemaSignatureCacheUsesPlainWeakHashMap() {
-		DefaultResultSetMapper mapper = (DefaultResultSetMapper) ResultSetMapper.withPlanCachingEnabled(true).build();
-
-		Assertions.assertInstanceOf(WeakHashMap.class, mapper.getSchemaSignatureByResultSetMetaData(),
-				"Schema-signature metadata cache should retain weak-key behavior without using a synchronized wrapper");
-	}
-
-	@Test
-	public void testSchemaSignatureIsMemoizedPerResultSet_Planned() throws Exception {
+	public void testDetachedMapperChecksSchemaOnEachCallAndReusesTheMatchingRowPlan() throws Exception {
 		DefaultResultSetMapper mapper = (DefaultResultSetMapper) ResultSetMapper.withPlanCachingEnabled(true).build();
 		Database db = Database.with(createInMemoryDataSource("schema_signature_memo"), DatabaseType.GENERIC)
 				.build();
@@ -336,8 +327,8 @@ public class RowPlanningCacheTests {
 			Assertions.assertEquals(1, row.getId());
 		}
 
-		Assertions.assertEquals(2, columnLabelCalls.get(),
-				"Schema-signature and row-plan metadata should be read once per ResultSet, even if getMetaData() returns fresh objects");
+		Assertions.assertEquals(4, columnLabelCalls.get(), "Three signature reads and one row-plan build");
+		Assertions.assertEquals(1, mapper.getRowPlanningCacheForResultClass(SignatureMemoRow.class).size());
 	}
 
 	// ---------- 3) Character standard type formatting bug ----------

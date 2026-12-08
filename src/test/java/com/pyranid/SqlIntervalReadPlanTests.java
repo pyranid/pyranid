@@ -20,6 +20,7 @@ import java.sql.Types;
 import java.time.Duration;
 import java.time.Period;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -42,14 +43,16 @@ class SqlIntervalReadPlanTests {
 		for (Class<?> shape : List.of(IntervalRow.class, IntervalBean.class, FanOut.class, TwoIntervals.class)) {
 			DefaultResultSetMapper mapper = mapper(true, List.of());
 			Row row = new Row(); StatementContext<?> context = context(mapper, DatabaseType.POSTGRESQL, shape);
-			assertInterval(EXPECTED, map(mapper, context, row, shape));
-			int types = row.types.get(), names = row.names.get(), metadata = row.metadataReads.get();
-			for (int repeat = 0; repeat < 4; repeat++) assertInterval(EXPECTED, map(mapper, context, row, shape));
-			assertEquals(types, row.types.get(), shape.getName());
-			assertEquals(names, row.names.get(), shape.getName());
-			assertEquals(metadata + 4, row.metadataReads.get(), "Only map's existing metadata acquisition remains per row");
-			assertEquals(5, row.textReads.get(), "Fan-out still shares one typed read per row");
-			assertEquals(shape == FanOut.class ? 5 : 0, row.rawReads.get());
+			try (var ignored = row.activateExecution(context)) {
+				assertInterval(EXPECTED, map(mapper, context, row, shape));
+				int types = row.types.get(), names = row.names.get(), metadata = row.metadataReads.get();
+				for (int repeat = 0; repeat < 4; repeat++) assertInterval(EXPECTED, map(mapper, context, row, shape));
+				assertEquals(types, row.types.get(), shape.getName());
+				assertEquals(names, row.names.get(), shape.getName());
+				assertEquals(metadata + 4, row.metadataReads.get(), "Only map's existing metadata acquisition remains per row");
+				assertEquals(5, row.textReads.get(), "Fan-out still shares one typed read per row");
+				assertEquals(shape == FanOut.class ? 5 : 0, row.rawReads.get());
+			}
 		}
 	}
 
@@ -111,15 +114,17 @@ class SqlIntervalReadPlanTests {
 				row.failNames = fail.get(); return CustomColumnMapper.MappingResult.fallback();
 			})));
 			StatementContext<?> context = context(mapper, DatabaseType.POSTGRESQL, shape);
-			Throwable failure = assertThrows(Throwable.class, () -> map(mapper, context, row, shape));
-			while (failure != row.metadataFailure && failure.getCause() != null) failure = failure.getCause();
-			assertSame(row.metadataFailure, failure);
-			assertEquals(0, row.textReads.get());
-			fail.set(false); row.failNames = false;
-			assertInterval(EXPECTED, map(mapper, context, row, shape));
-			int types = row.types.get(), names = row.names.get();
-			assertInterval(EXPECTED, map(mapper, context, row, shape));
-			if (shape != SqlInterval.class) { assertEquals(types, row.types.get()); assertEquals(names, row.names.get()); }
+			try (var ignored = row.activateExecution(context)) {
+				Throwable failure = assertThrows(Throwable.class, () -> map(mapper, context, row, shape));
+				while (failure != row.metadataFailure && failure.getCause() != null) failure = failure.getCause();
+				assertSame(row.metadataFailure, failure);
+				assertEquals(0, row.textReads.get());
+				fail.set(false); row.failNames = false;
+				assertInterval(EXPECTED, map(mapper, context, row, shape));
+				int types = row.types.get(), names = row.names.get();
+				assertInterval(EXPECTED, map(mapper, context, row, shape));
+				if (shape != SqlInterval.class) { assertEquals(types, row.types.get()); assertEquals(names, row.names.get()); }
+			}
 		}
 	}
 
@@ -285,6 +290,7 @@ class SqlIntervalReadPlanTests {
 					});
 			this.rows = (ResultSet) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{ResultSet.class},
 					(proxy, method, args) -> switch (method.getName()) {
+						case "next" -> true;
 						case "getMetaData" -> { metadataReads.incrementAndGet(); yield metadata; }
 						case "getObject" -> { rawReads.incrementAndGet(); lastNull = sqlNull; yield sqlNull ? null : raw; }
 						case "getString" -> { textReads.incrementAndGet(); lastNull = sqlNull; yield sqlNull ? null : text; }
@@ -295,6 +301,29 @@ class SqlIntervalReadPlanTests {
 						case "close" -> null;
 						default -> throw new AssertionError(method);
 					});
+		}
+
+		// Warm metadata assertions exercise rows mapped by one statement execution.
+		AutoCloseable activateExecution(StatementContext<?> context) throws SQLException {
+			JDBCDataSource source = new JDBCDataSource();
+			source.setUrl("jdbc:hsqldb:mem:interval_read_plan");
+			source.setUser("sa");
+			var connections = new StatementConnections(source, Optional::empty,
+					connection -> Database.closeConnection(connection, context.getDatabaseDialect()),
+					context.getDatabaseType(), context.getDatabaseDialect());
+			var execution = new StatementExecution(context, connections, new MetricsCollectorDispatcher(null));
+			execution.acquire("interval read plan");
+			try {
+				assertTrue(execution.nextResultSetRow(this.rows));
+			} catch (Throwable failure) {
+				execution.close(failure);
+				throw failure;
+			}
+			var scope = JdbcCallbackContext.activate(execution);
+			return () -> {
+				scope.close();
+				assertNull(execution.close(null));
+			};
 		}
 	}
 }

@@ -31,6 +31,8 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.Types;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Timestamp;
@@ -133,6 +135,40 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 
 	@TempDir
 	private Path tempDir;
+
+	public record CityState(String city, String state) {}
+
+	@Test
+	void detachedMapperReadsTheCurrentColumnOrderWhenSqliteReusesAStatement() throws SQLException {
+		Database db = database();
+		ResultSetMapper mapper = ResultSetMapper.withDefaultConfiguration();
+		InstanceProvider instances = new InstanceProvider() {};
+		String firstSql = "SELECT 'Albany' AS city, 'NY' AS state";
+		String secondSql = "SELECT 'MA' AS state, 'Boston' AS city";
+		try (Connection connection = dataSource().getConnection(); var statement = connection.createStatement()) {
+			var firstContext = StatementContext.<CityState>with(Statement.of("first", firstSql), db).build();
+			try (ResultSet rows = statement.executeQuery(firstSql)) {
+				Assertions.assertTrue(rows.next());
+				Assertions.assertEquals(new CityState("Albany", "NY"), mapper.map(firstContext, rows, CityState.class, instances).orElseThrow());
+			}
+			var secondContext = StatementContext.<CityState>with(Statement.of("second", secondSql), db).build();
+			try (ResultSet rows = statement.executeQuery(secondSql)) {
+				Assertions.assertTrue(rows.next());
+				Assertions.assertEquals(new CityState("Boston", "MA"), mapper.map(secondContext, rows, CityState.class, instances).orElseThrow());
+			}
+		}
+	}
+
+	@Test
+	public void testLineCommentsEndAtLineFeedOrEndOfInput() {
+		Database db = database();
+		for (String lineEnding : List.of("\n", "\r\n")) {
+			String sql = "SELECT 10 -- comment\r :ignored" + lineEnding + " + :delta";
+			Assertions.assertEquals(13, db.query(sql).bind("delta", 3).fetchObject(Integer.class).orElseThrow());
+		}
+		Assertions.assertEquals(3, db.query("SELECT :delta -- comment\r :ignored")
+				.bind("delta", 3).fetchObject(Integer.class).orElseThrow());
+	}
 
 	@Test
 	public void testBracketIdentifiersDoNotBecomeNamedParameters() {
@@ -868,6 +904,74 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 
 	private Query temporalQuery(Database db, int id) {
 		return db.query("SELECT value FROM pyranid_sqlite_temporals WHERE id = :id").bind("id", id);
+	}
+
+	@Test
+	void mapReadersFollowTheCurrentStorageClassThroughDirectAndWrappedCursors() {
+		DataSource source = dataSource();
+		Database setup = Database.with(source, DatabaseType.SQLITE).build();
+		setup.query("CREATE TABLE map_storage (id INTEGER PRIMARY KEY, stamp DATETIME, v)").execute();
+		setup.query("""
+				INSERT INTO map_storage VALUES
+					(1, '2026-03-04 05:06:07', 1), (2, x'11', 2.5), (3, NULL, 'text'),
+					(4, '2026-03-04 05:06:07', x'12'), (5, '2026-03-04 05:06:07', NULL)
+				""").execute();
+
+		for (DataSource dataSource : List.of(source, SqliteDateFormatFixtures.wrapped(source, new AtomicInteger()))) {
+			Database db = Database.with(dataSource, DatabaseType.SQLITE)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(true).detachLobValues(true).maxLobBytes(1L).build())
+					.build();
+			List<Map<String, Object>> rows = db.query("SELECT stamp, v FROM map_storage ORDER BY id").fetchList(Query.mapRowType());
+			LocalDateTime stamp = LocalDateTime.of(2026, 3, 4, 5, 6, 7);
+			Assertions.assertEquals(Map.of("stamp", stamp, "v", 1), rows.get(0));
+			Assertions.assertArrayEquals(new byte[]{0x11}, (byte[]) rows.get(1).get("stamp"));
+			Assertions.assertEquals(2.5, rows.get(1).get("v"));
+			Assertions.assertNull(rows.get(2).get("stamp"));
+			Assertions.assertEquals("text", rows.get(2).get("v"));
+			Assertions.assertEquals(stamp, rows.get(3).get("stamp"));
+			Assertions.assertArrayEquals(new byte[]{0x12}, (byte[]) rows.get(3).get("v"));
+			Assertions.assertTrue(rows.get(4).containsKey("v"));
+			Assertions.assertNull(rows.get(4).get("v"));
+
+			var limit = Assertions.assertThrows(DatabaseException.class,
+					() -> db.query("SELECT 1 AS v UNION ALL SELECT x'0102'").fetchList(Query.mapRowType()));
+			Assertions.assertTrue(limit.getMessage().contains("exceeds configured materialization limit"));
+			var duplicate = Assertions.assertThrows(DatabaseException.class,
+					() -> db.query("SELECT stamp AS V, v FROM map_storage").fetchList(Query.mapRowType()));
+			Assertions.assertTrue(duplicate.getMessage().contains("Duplicate column label 'v'"));
+		}
+	}
+
+	@Test
+	void mapReadersRecheckTheTypeNameWhenTheJdbcTypeStaysTheSame() throws SQLException {
+		DataSource source = dataSource();
+		Database setup = Database.with(source, DatabaseType.SQLITE).build();
+		String timestamp = "2026-03-04T05:06:07Z";
+		setup.query("CREATE TABLE map_declarations (plain TEXT, zoned TIMESTAMPTZ)").execute();
+		setup.query("INSERT INTO map_declarations VALUES (:v, :v)").bind("v", timestamp).execute();
+		try (Connection connection = source.getConnection(); var statement = connection.createStatement();
+				 ResultSet declarations = statement.executeQuery("SELECT zoned AS v FROM map_declarations")) {
+			Assertions.assertTrue(declarations.next());
+			ResultSetMetaData zoned = declarations.getMetaData();
+			Assertions.assertEquals(Types.VARCHAR, zoned.getColumnType(1));
+			Assertions.assertEquals("TIMESTAMPTZ", zoned.getColumnTypeName(1));
+			// Simulate a metadata decorator that changes the declaration for the next row of one cursor.
+			var mapper = new DefaultResultSetMapper(ResultSetMapper.withPlanCachingEnabled(true)) {
+				int row;
+
+				@Override
+				protected <T> Map<String, Object> mapResultSetToMap(StatementContext<T> context, ResultSet rows,
+						ResultSetMetaData metadata) throws SQLException {
+					Assertions.assertEquals(Types.VARCHAR, metadata.getColumnType(1));
+					return super.mapResultSetToMap(context, rows, ++this.row == 2 ? zoned : metadata);
+				}
+			};
+			Database db = Database.with(source, DatabaseType.SQLITE).resultSetMapper(mapper).build();
+			List<Map<String, Object>> rows = db.query("SELECT plain AS v FROM map_declarations UNION ALL SELECT plain FROM map_declarations")
+					.fetchList(Query.mapRowType());
+			Assertions.assertEquals(timestamp, rows.get(0).get("v"));
+			Assertions.assertEquals(OffsetDateTime.parse(timestamp), rows.get(1).get("v"));
+		}
 	}
 
 	private SQLiteDataSource customDateFormatSource(String format) {

@@ -752,6 +752,13 @@ public class DatabaseTests {
 	}
 
 	@Test
+	public void testSqliteLineCommentsKeepBareCarriageReturns() {
+		String sql = "SELECT :start -- comment\r + :middle\n + :end";
+		Assertions.assertEquals(List.of("start", "end"), parseNamedParameters(sql, DatabaseType.SQLITE));
+		Assertions.assertEquals(List.of("start", "middle", "end"), parseNamedParameters(sql, DatabaseType.POSTGRESQL));
+	}
+
+	@Test
 	public void testNamedParameterParsingSkipsNestedBlockComments() {
 		String sql = """
 				SELECT *

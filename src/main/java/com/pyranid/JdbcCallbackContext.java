@@ -34,6 +34,11 @@ final class JdbcCallbackContext {
 		return CURRENT.get();
 	}
 
+	static @Nullable StatementExecution currentForRows(StatementContext<?> context, ResultSet rows) {
+		StatementExecution execution = CURRENT.get();
+		return execution != null && execution.ownsRows(context, rows) ? execution : null;
+	}
+
 	static Scope activate(StatementExecution execution) {
 		StatementExecution previous = CURRENT.get();
 		// A standalone operation must also shadow an enclosing transaction's callback context.

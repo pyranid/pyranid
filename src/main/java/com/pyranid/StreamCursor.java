@@ -26,6 +26,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Spliterator;
+import java.util.Spliterators;
+import java.util.function.Consumer;
 
 import static java.lang.String.format;
 import static java.lang.System.nanoTime;
@@ -163,6 +166,25 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			close();
 			throw e;
 		}
+	}
+
+	Spliterator<T> spliterator() {
+		if (!this.lease.transactional())
+			return Spliterators.spliteratorUnknownSize(this, Spliterator.ORDERED);
+
+		// Exhausting the cursor releases a transaction lock held by the opening thread.
+		return new Spliterators.AbstractSpliterator<>(Long.MAX_VALUE, Spliterator.ORDERED) {
+			@Override
+			public @Nullable Spliterator<T> trySplit() { return null; }
+
+			@Override
+			public boolean tryAdvance(Consumer<? super T> action) {
+				requireNonNull(action);
+				if (!hasNext()) return false;
+				action.accept(next());
+				return true;
+			}
+		};
 	}
 
 	@Override
