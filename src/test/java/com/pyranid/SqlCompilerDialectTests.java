@@ -166,6 +166,18 @@ class SqlCompilerDialectTests {
 	}
 
 	@Test
+	void postgresScansExpressionsInsideNestedArrayConstructors() {
+		String sql = "SELECT ARRAY[[:doc::jsonb ? :key], [:doc::jsonb ?? :other]]::boolean[][]";
+		var parsed = SqlCompiler.parseNamedParameterSql(sql, DatabaseType.POSTGRESQL);
+		assertEquals(List.of("doc", "key", "doc", "other"), parsed.parameterNames);
+		assertEquals("SELECT ARRAY[[?::jsonb ?? ?], [?::jsonb ?? ?]]::boolean[][]", String.join("?", parsed.sqlFragments));
+		String commented = "SELECT aRrAy /* [ :ignored */ [[']', :a], -- ] :ignored\n [$$[ :ignored$$, :b]], [name:ignored]";
+		assertEquals(List.of("a", "b"), SqlCompiler.parseNamedParameterSql(commented, DatabaseType.POSTGRESQL).parameterNames);
+		assertThrows(IllegalArgumentException.class, () ->
+				SqlCompiler.parseNamedParameterSql("SELECT ARRAY[[?, :b]]", DatabaseType.POSTGRESQL));
+	}
+
+	@Test
 	void postgresQualifiedOperatorNamesEscapeQuestionMarksWithoutConsumingBindings() {
 		var compact = SqlCompiler.parseNamedParameterSql("SELECT :doc::jsonb OPERATOR(pg_catalog.?) :key", DatabaseType.POSTGRESQL);
 		assertEquals(List.of("doc", "key"), compact.parameterNames);

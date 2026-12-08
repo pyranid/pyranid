@@ -97,6 +97,7 @@ final class SqlCompiler {
 		int previousMeaningfulIndex = -1;
 		PostgresOperatorPart postgresOperatorPart = null;
 		int postgresIdentifierEnd = -1;
+		int postgresArrayDepth = 0;
 
 		for (int i = 0; i < sql.length(); ) {
 			if (oracleQuoteClosingDelimiter != null) {
@@ -299,8 +300,7 @@ final class SqlCompiler {
 					}
 				}
 			}
-			if (postgres && c == '(' && sql.regionMatches(true, previousMeaningfulIndex - 7, "OPERATOR", 0, 8)
-					&& !isIdentifierContinuation(sql, previousMeaningfulIndex - 7))
+			if (postgres && c == '(' && postgresKeywordEndsAt(sql, previousMeaningfulIndex, "OPERATOR"))
 				postgresOperatorPart = PostgresOperatorPart.SCHEMA;
 
 			if ((c == 'U' || c == 'u') && !isIdentifierContinuation(sql, i)
@@ -374,11 +374,14 @@ final class SqlCompiler {
 				}
 			}
 
-			// SQL Server and SQLite always treat brackets as quoted identifiers, including after
-			// expressions (implicit aliases) and WHERE. Other modes retain their subscript behavior.
-			if (!duckDb && jsonScope == null && c == '['
-					&& (bracketIdentifiers
-					|| !isBracketSubscriptStart(sql, i))) {
+			// Inner brackets in a PostgreSQL ARRAY constructor enclose expressions even when
+			// they follow an opening bracket or comma. Resume ordinary bracket rules at its end.
+			if (c == '[' && postgres && (postgresArrayDepth > 0 || postgresKeywordEndsAt(sql, previousMeaningfulIndex, "ARRAY"))) {
+				++postgresArrayDepth;
+			} else if (c == ']' && postgresArrayDepth > 0) {
+				--postgresArrayDepth;
+			} else if (c == '[' && !duckDb && jsonScope == null
+					&& (bracketIdentifiers || !isBracketSubscriptStart(sql, i))) {
 				inBracketQuote = true;
 				bracketQuoteStartIndex = i;
 				sqlFragment.append(c);
@@ -785,6 +788,11 @@ final class SqlCompiler {
 	}
 
 	private enum PostgresOperatorPart { SCHEMA, DOT, NAME, CLOSE, OPERAND }
+
+	private static boolean postgresKeywordEndsAt(String sql, int last, String keyword) {
+		int start = last + 1 - keyword.length();
+		return sql.regionMatches(true, start, keyword, 0, keyword.length()) && !isIdentifierContinuation(sql, start);
+	}
 
 	private static int postgresIdentifierPrefixEnd(String sql, int start) {
 		char c = sql.charAt(start);

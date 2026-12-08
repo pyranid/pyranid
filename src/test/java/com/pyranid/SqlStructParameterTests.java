@@ -362,8 +362,9 @@ public class SqlStructParameterTests {
 				new DefaultPreparedStatementBinder().bindParameter(statementContext, capture.preparedStatement(false), 1,
 						Parameters.sqlArrayOf("event_timestamp", List.of(instant))));
 
-		Assertions.assertTrue(exception.getMessage().contains("timestamp semantics are unknown"));
-		Assertions.assertTrue(exception.getMessage().contains("event_timestamp"));
+		Assertions.assertEquals("Cannot safely bind Instant to DuckDB ARRAY element type 'event_timestamp' "
+				+ "because its timestamp semantics are unknown; use an explicit TIMESTAMP or TIMESTAMPTZ type declaration",
+				exception.getMessage());
 		Assertions.assertTrue(capture.arrays.isEmpty());
 	}
 

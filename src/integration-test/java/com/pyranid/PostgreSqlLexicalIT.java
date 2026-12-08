@@ -60,6 +60,15 @@ class PostgreSqlLexicalIT {
 	}
 
 	@Test
+	void nestedArrayConstructorBindsEachElementByName() {
+		Database database = Database.with(source(), DatabaseType.POSTGRESQL).build();
+		assertArrayEquals(new Integer[][]{{11, 12}, {21, 22}},
+				database.query("SELECT ARRAY[[:a,:b],[:c,:d]]")
+						.bind("d", 22).bind("c", 21).bind("b", 12).bind("a", 11)
+						.fetchObject(Integer[][].class).orElseThrow());
+	}
+
+	@Test
 	void qualifiedJsonOperatorsKeepTheirNamedOperands() {
 		var database = Database.with(source(), DatabaseType.POSTGRESQL).build();
 		String sql = "SELECT :doc::jsonb OPERATOR(pg_catalog.?) :key"

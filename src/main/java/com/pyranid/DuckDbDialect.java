@@ -155,7 +155,7 @@ final class DuckDbDialect extends GenericDialect {
 		requireNonNull(element);
 		requireNonNull(timeZone);
 
-		return normalizeContainerElement(baseTypeName, element, timeZone);
+		return normalizeContainerElement(baseTypeName, null, element, timeZone);
 	}
 
 	@NonNull
@@ -177,20 +177,10 @@ final class DuckDbDialect extends GenericDialect {
 	}
 
 	@NonNull
-	private Object normalizeContainerElement(@NonNull String targetTypeName,
-																 @NonNull Object element,
-																 @NonNull ZoneId timeZone) {
-		requireNonNull(targetTypeName);
-		return normalizeContainerElement(targetTypeName, format("ARRAY element type '%s'", targetTypeName),
-				element, timeZone);
-	}
-
-	@NonNull
 	private Object normalizeContainerElement(@Nullable String targetTypeName,
-																 @NonNull String targetDescription,
+																 @Nullable String structAttributeDescription,
 																 @NonNull Object element,
 																 @NonNull ZoneId timeZone) {
-		requireNonNull(targetDescription);
 		requireNonNull(element);
 		requireNonNull(timeZone);
 
@@ -213,10 +203,14 @@ final class DuckDbDialect extends GenericDialect {
 			case TIMESTAMP_WITHOUT_TIME_ZONE -> LocalDateTime.ofInstant(instant, timeZone);
 			case TIMESTAMP_WITH_TIME_ZONE -> OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
 			case NON_TEMPORAL -> element.toString();
-			case UNKNOWN -> throw new IllegalArgumentException(format(
-					"Cannot safely bind %s to DuckDB %s because its timestamp semantics are unknown; "
-							+ "use an explicit TIMESTAMP or TIMESTAMPTZ type declaration",
-					element.getClass().getSimpleName(), targetDescription));
+			case UNKNOWN -> {
+				String targetDescription = structAttributeDescription != null ? structAttributeDescription
+						: format("ARRAY element type '%s'", targetTypeName);
+				throw new IllegalArgumentException(format(
+						"Cannot safely bind %s to DuckDB %s because its timestamp semantics are unknown; "
+								+ "use an explicit TIMESTAMP or TIMESTAMPTZ type declaration",
+						element.getClass().getSimpleName(), targetDescription));
+			}
 		};
 	}
 
