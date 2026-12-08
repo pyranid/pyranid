@@ -444,6 +444,17 @@ public class DuckDbIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 	}
 
 	@Test
+	public void testMapRowPreservesNestedListValues() {
+		var row = database().query("SELECT MAP(['numbers', 'empty', 'missing'], [[2, NULL, 1], [], NULL]) AS payload")
+				.fetchObject(Query.mapRowType()).orElseThrow();
+		var payload = Assertions.assertInstanceOf(Map.class, row.get("payload"));
+		Assertions.assertEquals(List.of("numbers", "empty", "missing"), List.copyOf(payload.keySet()));
+		Assertions.assertArrayEquals(new Object[]{2, null, 1}, Assertions.assertInstanceOf(Object[].class, payload.get("numbers")));
+		Assertions.assertArrayEquals(new Object[0], Assertions.assertInstanceOf(Object[].class, payload.get("empty")));
+		Assertions.assertNull(payload.get("missing"));
+	}
+
+	@Test
 	public void testDuckDbNestedMapValuesContainNoDriverTypes() {
 		Database db = database();
 		String sql = "SELECT {'values': map(['doc'], ['{\"kind\":\"nested\"}'::JSON])} AS payload";

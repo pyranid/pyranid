@@ -106,7 +106,7 @@ final class GuardedJdbcValue implements InvocationHandler {
 
 	private static @Nullable Object wrap(@Nullable PyranidRawConnection scope, Class<?> declaredType, @Nullable Object value,
 			boolean borrowed, @Nullable Statement parent, boolean typeMapsUnsupported) {
-		if (value == null || declaredType.isPrimitive() || isPlainValue(value)) return value;
+		if (value == null || declaredType.isPrimitive() || isPlainValue(value, 2)) return value;
 		Object result = wrapLeaf(scope, declaredType, value, borrowed, parent, typeMapsUnsupported);
 		if (result == value && JdbcValueContainers.isContainer(value))
 			return JdbcValueContainers.transform(value, element -> wrapLeaf(scope, Object.class, element, false, null, typeMapsUnsupported));
@@ -189,32 +189,42 @@ final class GuardedJdbcValue implements InvocationHandler {
 	}
 
 	static boolean isPlainClass(Class<?> type) {
+		return knownValueType(type) == Shape.PLAIN;
+	}
+
+	private static @Nullable ValueType knownValueType(Class<?> type) {
 		try {
-			return VALUE_TYPES.get(type) == Shape.PLAIN;
+			return VALUE_TYPES.get(type);
 		} catch (LinkageError | SecurityException unavailable) {
 			// An optional driver type can be absent from a public method signature. A failed inspection
 			// cannot prove a class plain. Only an actual value inside a managed callback needs the guard.
-			return false;
+			return null;
 		}
 	}
 
-	/** Flat containers of plain values need no identity tables. Nested graphs use the cycle-aware traversal. */
-	private static boolean isPlainValue(Object value) {
-		ValueType type = VALUE_TYPES.get(value.getClass());
-		if (type != Shape.CONTAINER) return type == Shape.PLAIN;
+	// A driver may return the same child under many keys. Bound repeated scans of that child and let
+	// the identity-aware traversal visit larger shared children once. Flat root containers keep their full scan.
+	private static final int MAX_NESTED_ENTRIES = 64;
+
+	private static boolean isPlainValue(@Nullable Object value, int containerLevels) {
+		if (value == null) return true;
+		ValueType type = knownValueType(value.getClass());
+		if (type != Shape.CONTAINER || containerLevels == 0) return type == Shape.PLAIN;
+
+		int remaining = containerLevels == 1 ? MAX_NESTED_ENTRIES : Integer.MAX_VALUE;
 		if (value instanceof Object[] array) {
-			for (Object item : array) if (!isPlainElement(item)) return false;
+			if (array.length > remaining) return false;
+			for (Object item : array) if (!isPlainValue(item, containerLevels - 1)) return false;
 		} else if (value instanceof Map<?, ?> map) {
-			for (Map.Entry<?, ?> entry : map.entrySet())
-				if (!isPlainElement(entry.getKey()) || !isPlainElement(entry.getValue())) return false;
+			for (Map.Entry<?, ?> entry : map.entrySet()) {
+				if (remaining-- == 0 || !isPlainValue(entry.getKey(), containerLevels - 1)
+						|| !isPlainValue(entry.getValue(), containerLevels - 1)) return false;
+			}
 		} else {
-			for (Object item : (Collection<?>) value) if (!isPlainElement(item)) return false;
+			for (Object item : (Collection<?>) value)
+				if (remaining-- == 0 || !isPlainValue(item, containerLevels - 1)) return false;
 		}
 		return true;
-	}
-
-	private static boolean isPlainElement(@Nullable Object value) {
-		return value == null || isPlainClass(value.getClass());
 	}
 
 	private static @Nullable GuardedJdbcValue handler(Object value) {

@@ -11,6 +11,9 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Wrapper;
+import java.util.AbstractList;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,7 +21,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 class GuardedJdbcValueTests {
-	private static final class NativeWrapper implements Wrapper {
+	private static final class NativeWrapper extends ArrayList<String> implements Wrapper {
 		@Override public boolean isWrapperFor(Class<?> type) { return true; }
 		@Override public <T> T unwrap(Class<T> type) { throw new AssertionError("Must not consult the native wrapper"); }
 	}
@@ -46,6 +49,42 @@ class GuardedJdbcValueTests {
 		assertFalse(view.isWrapperFor(Object.class));
 		assertThrows(SQLException.class, () -> view.unwrap(Connection.class));
 		assertThrows(SQLException.class, () -> view.unwrap(NativeWrapper.class));
+	}
+
+	@Test
+	void manyAliasesOfALargeNestedListDoNotRescanItsElementsForEachAlias() {
+		class CountingList extends AbstractList<Integer> {
+			int elementReads;
+
+			@Override public int size() { return 1_024; }
+			@Override public Integer get(int index) {
+				++elementReads;
+				return java.util.Objects.checkIndex(index, size());
+			}
+		}
+		var child = new CountingList();
+		var aliases = Collections.nCopies(128, child);
+		assertSame(aliases, PyranidRawConnection.guardMappedValue(aliases));
+		assertTrue(child.elementReads <= 2 * child.size(), () -> "Shared list was read " + child.elementReads + " times");
+	}
+
+	@Test
+	void aJdbcWrapperThatIsAlsoACollectionExpiresWithItsCallbackWhenUsedAsAMapKey() throws SQLException {
+		var key = new NativeWrapper();
+		key.add("ordinary element");
+		var original = Map.of(key, List.of(1, 2));
+		var scope = new PyranidRawConnection(connectionWithTypeMap(Map.of()));
+		Wrapper guardedKey;
+		try {
+			var guarded = (Map<?, ?>) GuardedJdbcValue.wrap(scope, Object.class, original, false, null);
+			guardedKey = assertInstanceOf(Wrapper.class, guarded.keySet().iterator().next());
+			assertNotSame(key, guardedKey);
+			assertEquals(List.of(1, 2), guarded.get(guardedKey));
+			assertFalse(guardedKey.isWrapperFor(NativeWrapper.class));
+		} finally {
+			scope.release();
+		}
+		assertThrows(IllegalStateException.class, () -> guardedKey.isWrapperFor(Wrapper.class));
 	}
 
 	@Test
@@ -696,5 +735,8 @@ class GuardedJdbcValueTests {
 	void vendorConnectionCarriersCannotPassAsOrdinaryContainers() {
 		assertThrows(DatabaseException.class, () -> PyranidRawConnection.guardMappedValue(new ConnectionMap()));
 		assertThrows(DatabaseException.class, () -> PyranidRawConnection.guardMappedValue(List.of(new ConnectionMap())));
+		var values = new ArrayList<Object>(Collections.nCopies(128, "plain"));
+		values.add(new ConnectionMap());
+		assertThrows(DatabaseException.class, () -> PyranidRawConnection.guardMappedValue(Map.of("list", values)));
 	}
 }
