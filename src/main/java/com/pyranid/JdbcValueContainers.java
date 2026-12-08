@@ -67,12 +67,16 @@ final class JdbcValueContainers {
 			Map<Object, Object> result = new LinkedHashMap<>();
 			replacements.put(value, result);
 			map.forEach((key, item) -> result.put(copy(key, replacements), copy(item, replacements)));
+			if (result.size() != map.size())
+				throw new DatabaseException("JDBC map contains keys that become equal after conversion");
 			return result;
 		}
 		if (value instanceof Collection<?> collection) {
 			Collection<Object> result = value instanceof Set<?> ? new LinkedHashSet<>() : new ArrayList<>(collection.size());
 			replacements.put(value, result);
-			for (Object item : collection) result.add(copy(item, replacements));
+			for (Object item : collection)
+				if (!result.add(copy(item, replacements)))
+					throw new DatabaseException("JDBC set contains elements that become equal after conversion");
 			return result;
 		}
 		return value;

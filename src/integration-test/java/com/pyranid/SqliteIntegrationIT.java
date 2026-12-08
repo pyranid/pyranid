@@ -23,27 +23,40 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.SQLiteConfig;
 import org.sqlite.SQLiteDataSource;
+import org.sqlite.date.FastDateFormat;
 
 import javax.sql.DataSource;
 import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
@@ -417,9 +430,400 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 					// Both space and T custom formats can look like ISO: ISO parsing would silently swap month/day.
 					assertTemporalTargets(db, 1, local.atZone(zone).toInstant(), local.atZone(zone).toOffsetDateTime(),
 							local, zone, false);
+					// SQLite reports a TEXT column, and expressions over a TIMESTAMP column, as character columns.
+					recreateTable(db, "pyranid_sqlite_temporal_text", "CREATE TABLE pyranid_sqlite_temporal_text (value TEXT)");
+					try (Connection connection = nativeSource.getConnection();
+							 PreparedStatement statement = connection.prepareStatement("INSERT INTO pyranid_sqlite_temporal_text VALUES (?)")) {
+						statement.setTimestamp(1, Timestamp.valueOf(local));
+						statement.executeUpdate();
+					}
+					for (String sql : List.of("SELECT value FROM pyranid_sqlite_temporal_text",
+							"SELECT MAX(value) FROM pyranid_sqlite_temporals", "SELECT COALESCE(value, '') FROM pyranid_sqlite_temporals",
+							"SELECT CASE WHEN id = 1 THEN value END FROM pyranid_sqlite_temporals")) {
+						assertScalarTemporalTargets(db, sql, local, zone);
+						// A time scalar of timestamp text keeps the driver's reading too.
+						Assertions.assertEquals(driverReading(nativeSource, sql, LocalTime.class),
+								db.query(sql).fetchObject(LocalTime.class).orElseThrow(), sql);
+					}
 					if (wrapped) Assertions.assertTrue(unwraps.get() > 0, "format lookup must unwrap the borrowed connection");
 				}
 			}
+		}
+	}
+
+	@Test
+	public void testSqliteReadsItsOwnTimestampWritesUnderCustomDateFormats() {
+		// Through the driver, formats that prefix-match the ISO text read nine fractional digits as milliseconds, or
+		// drop the fraction and the Z. Formats that cannot parse it fail for instant text ending in Z, and Xerial's
+		// LocalDateTime.parse fallback reads local text correctly. A longer year writes over at most the last five
+		// characters before yyyy, so the last two formats cannot write the form either.
+		for (String format : List.of("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss",
+				"yyyy-dd-MM HH:mm:ss.SSS", "yyyy/MM/dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss.SSSZZ", "dd-MMM-yyyy",
+				"EEE MMM dd HH:mm:ss zzz yyyy"))
+			assertSqliteReadsItsOwnTimestampWrites(format);
+	}
+
+	@Test
+	public void testSqliteReadsItsOwnTimestampWritesUnderLocalizedMonthNames() {
+		// Chinese short names for October to December are "10" to "12", so the driver's lenient parse accepts the ISO
+		// text under these formats: day 2026 of month 11 of year 29, a date in year 35.
+		Locale original = Locale.getDefault();
+		Locale originalDisplay = Locale.getDefault(Locale.Category.DISPLAY);
+		Locale originalFormat = Locale.getDefault(Locale.Category.FORMAT);
+		try {
+			Locale.setDefault(Locale.forLanguageTag("zh-CN"));
+			for (String format : List.of("dd-MMM-yyyy", "d-MMMM-yyyy"))
+				assertSqliteReadsItsOwnTimestampWrites(format);
+		} finally {
+			Locale.setDefault(original);
+			Locale.setDefault(Locale.Category.DISPLAY, originalDisplay);
+			Locale.setDefault(Locale.Category.FORMAT, originalFormat);
+		}
+	}
+
+	@Test
+	public void testSqliteTimeTargetsRejectItsOwnTimestampWritesUnderCustomDateFormats() {
+		// With a fixed offset, the driver would give OffsetTime the clock time of a misread timestamp.
+		for (String format : List.of("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss")) {
+			Database db = Database.with(customDateFormatSource(format), DatabaseType.SQLITE).timeZone(ZoneOffset.UTC).build();
+			recreateTemporalTable(db);
+			insertTemporal(db, 1, Instant.parse("2026-11-29T10:15:30.123456789Z"));
+			insertTemporal(db, 2, LocalDateTime.parse("2026-11-29T10:15:30.123456789"));
+			for (int id : new int[]{1, 2})
+				for (String sql : List.of("SELECT value FROM pyranid_sqlite_temporals WHERE id = " + id,
+						"SELECT MAX(value) FROM pyranid_sqlite_temporals WHERE id = " + id))
+					for (Class<?> target : List.of(OffsetTime.class, LocalTime.class, java.sql.Time.class))
+						Assertions.assertThrows(DatabaseException.class, () -> db.query(sql).fetchObject(target),
+								format + ": " + sql + " -> " + target.getSimpleName());
+		}
+	}
+
+	private void assertSqliteReadsItsOwnTimestampWrites(String format) {
+		ZoneId zone = ZoneId.of("Asia/Tokyo");
+		Instant instant = Instant.parse("2026-11-29T10:15:30.123456789Z");
+		LocalDateTime local = LocalDateTime.parse("2026-11-29T10:15:30.123456789");
+		for (boolean cached : new boolean[]{false, true}) {
+			Database db = Database.with(customDateFormatSource(format), DatabaseType.SQLITE).timeZone(zone)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached).build()).build();
+			recreateTemporalTable(db);
+			insertTemporal(db, 1, instant);
+			insertTemporal(db, 2, local);
+			Assertions.assertEquals("2026-11-29T10:15:30.123456789Z", temporalQuery(db, 1).fetchObject(String.class).orElseThrow());
+			assertTemporalTargets(db, 1, instant, instant.atOffset(ZoneOffset.UTC), instant.atZone(zone).toLocalDateTime(), zone, true);
+			assertTemporalTargets(db, 2, local.atZone(zone).toInstant(), local.atZone(zone).toOffsetDateTime(), local, zone, false);
+			// A column and its aggregate read the same value as every date and timestamp target. Time targets
+			// reject timestamp text.
+			for (int id : new int[]{1, 2}) {
+				Instant expected = id == 1 ? instant : local.atZone(zone).toInstant();
+				for (String sql : List.of("SELECT value FROM pyranid_sqlite_temporals WHERE id = " + id,
+						"SELECT MAX(value) FROM pyranid_sqlite_temporals WHERE id = " + id)) {
+					String label = format + ": " + sql;
+					LocalDateTime expectedLocal = expected.atZone(zone).toLocalDateTime();
+					Assertions.assertEquals(expected, db.query(sql).fetchObject(Instant.class).orElseThrow(), label);
+					Assertions.assertEquals(expected, db.query(sql).fetchObject(OffsetDateTime.class).orElseThrow().toInstant(), label);
+					Assertions.assertEquals(expected, db.query(sql).fetchObject(ZonedDateTime.class).orElseThrow().toInstant(), label);
+					Assertions.assertEquals(expectedLocal, db.query(sql).fetchObject(LocalDateTime.class).orElseThrow(), label);
+					Assertions.assertEquals(expectedLocal.toLocalDate(), db.query(sql).fetchObject(LocalDate.class).orElseThrow(), label);
+					Assertions.assertEquals(java.sql.Date.valueOf(expectedLocal.toLocalDate()),
+							db.query(sql).fetchObject(java.sql.Date.class).orElseThrow(), label);
+					Assertions.assertEquals(Timestamp.from(expected), db.query(sql).fetchObject(Timestamp.class).orElseThrow(), label);
+					Assertions.assertEquals(Date.from(expected), db.query(sql).fetchObject(Date.class).orElseThrow(), label);
+					for (Class<?> timeTarget : List.of(LocalTime.class, java.sql.Time.class))
+						Assertions.assertThrows(DatabaseException.class, () -> db.query(sql).fetchObject(timeTarget),
+								label + " -> " + timeTarget.getSimpleName());
+				}
+			}
+			// A value read back finds its row.
+			Instant readBack = temporalQuery(db, 1).fetchObject(Instant.class).orElseThrow();
+			Assertions.assertEquals(1L, db.query("SELECT COUNT(*) FROM pyranid_sqlite_temporals WHERE value = :value")
+					.bind("value", readBack).fetchObject(Long.class).orElseThrow(), format);
+		}
+	}
+
+	@Test
+	public void testSqliteRefusesAmbiguousTimestampBindings() {
+		String format = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS";
+		Database db = Database.with(SqliteDateFormatFixtures.wrapped(customDateFormatSource(format), new AtomicInteger()),
+				DatabaseType.SQLITE).build();
+		recreateTemporalTable(db);
+		String insert = "INSERT INTO pyranid_sqlite_temporals VALUES (:id, :value)";
+		Instant instant = Instant.parse("2026-11-29T10:15:30.123456789Z");
+		LocalTimestampRow record = new LocalTimestampRow(LocalDateTime.ofInstant(instant, ZoneOffset.UTC));
+		OffsetBean bean = new OffsetBean();
+		bean.setValue(instant.atOffset(ZoneOffset.ofHours(3)));
+		for (Object value : List.of(instant, record.value(), bean.getValue(), instant.atZone(ZoneId.of("Asia/Tokyo")),
+				Timestamp.from(instant), Date.from(instant))) {
+			DatabaseException failure = Assertions.assertThrows(DatabaseException.class,
+					() -> db.query(insert).bind("id", 1).bind("value", value).execute());
+			assertAmbiguousTimestampParameter(failure, format);
+		}
+
+		List<Map<String, Object>> rows = List.of(Map.of("id", 1, "value", "safe"), Map.of("id", 2, "value", instant));
+		assertAmbiguousTimestampParameter(Assertions.assertThrows(DatabaseException.class,
+				() -> db.query(insert).executeBatch(rows)), format);
+		assertAmbiguousTimestampParameter(Assertions.assertThrows(DatabaseException.class,
+				() -> db.query(insert).executeBatchIncrementally(rows, counts -> Assertions.fail("unexpected chunk"))), format);
+		Assertions.assertEquals(0L, db.query("SELECT COUNT(*) FROM pyranid_sqlite_temporals").fetchObject(Long.class).orElseThrow());
+
+		// These parameters do not write Pyranid's nine-digit timestamp representation.
+		insertTemporal(db, 1, LocalDate.of(2026, 11, 29));
+		insertTemporal(db, 2, LocalTime.of(10, 15, 30));
+		db.query(insert).bind("id", 3).bind("value", null).execute();
+		Assertions.assertEquals(3L, db.query("SELECT COUNT(*) FROM pyranid_sqlite_temporals").fetchObject(Long.class).orElseThrow());
+	}
+
+	private static void assertAmbiguousTimestampParameter(DatabaseException failure, String format) {
+		Assertions.assertTrue(failure.getMessage().contains("parameter 2 (:value)"), failure::getMessage);
+		Assertions.assertTrue(failure.getMessage().contains(format), failure::getMessage);
+	}
+
+	@Test
+	public void testConservativeSqliteFormatCheckAlsoCoversLocalStrategyAndUnnamedParameters() throws Exception {
+		// This zone-name pattern can match the structural test even when the current zone name is distinguishable.
+		String format = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSSz";
+		SQLiteDataSource source = customDateFormatSource(format);
+		Database db = Database.with(source, DatabaseType.SQLITE)
+				.ambiguousTimestampBindingStrategy(AmbiguousTimestampBindingStrategy.TIMESTAMP_WITHOUT_TIME_ZONE).build();
+		Instant value = Instant.EPOCH;
+		DatabaseException named = Assertions.assertThrows(DatabaseException.class,
+				() -> db.query("SELECT :v").bind("v", value).fetchObject(String.class));
+		Assertions.assertTrue(named.getMessage().contains("parameter 1 (:v)"), named::getMessage);
+		Assertions.assertTrue(named.getMessage().contains(format), named::getMessage);
+		// Explicit calls to the public binder may supply a context with no diagnostic parameter names.
+		StatementContext<?> context = StatementContext.with(Statement.of("manual", "SELECT ?"), db).build();
+		try (Connection connection = source.getConnection(); PreparedStatement statement = connection.prepareStatement("SELECT ?")) {
+			DatabaseException unnamed = Assertions.assertThrows(DatabaseException.class,
+					() -> PreparedStatementBinder.withDefaultConfiguration().bindParameter(context, statement, 1, value));
+			Assertions.assertTrue(unnamed.getMessage().contains("parameter 1 because"), unnamed::getMessage);
+			Assertions.assertTrue(unnamed.getMessage().contains(format), unnamed::getMessage);
+		}
+	}
+
+	@Test
+	public void testSqliteTimestampBindingLooksUpFormatOncePerStatement() {
+		AtomicInteger unwraps = new AtomicInteger();
+		Database db = Database.with(SqliteDateFormatFixtures.wrapped(customDateFormatSource("yyyy/MM/dd HH:mm:ss"), unwraps),
+				DatabaseType.SQLITE).build();
+		db.query("CREATE TABLE samples (a TEXT, b TEXT)").execute();
+		String insert = "INSERT INTO samples VALUES (:a, :b)";
+		Instant instant = Instant.parse("2026-11-29T10:15:30.123456789Z");
+		unwraps.set(0);
+		db.query(insert).bind("a", instant).bind("b", instant).execute();
+		Assertions.assertEquals(1, unwraps.getAndSet(0));
+		Map<String, Instant> row = Map.of("a", instant, "b", instant);
+		db.query(insert).batchChunkSize(1).executeBatch(List.of(row, row, row));
+		Assertions.assertEquals(1, unwraps.getAndSet(0));
+		db.query(insert).bind("a", "text").bind("b", "text").execute();
+		Assertions.assertEquals(0, unwraps.get());
+	}
+
+	@Test
+	public void testSqliteCustomDateFormatsThatCanWriteIsoTextKeepDriverSemantics() throws Exception {
+		// Each format pads milliseconds to nine digits, so Xerial's text can take the form of Pyranid's own writes. For
+		// this value an unpadded hour and the day of year are two digits wide, and ZZ writes Z in a zone whose ID is UTC.
+		ZoneId zone = ZoneId.systemDefault();
+		LocalDateTime written = LocalDateTime.of(2024, 1, 15, 10, 45, 56, 123_000_000);
+		Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+		for (String format : List.of("yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS", "yyyy-MM-dd'T'h:mm:ss.SSSSSSSSS",
+				"yyyy-MM-D'T'HH:mm:ss.SSSSSSSSS", "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSSZZ")) {
+			boolean zoned = format.endsWith("ZZ");
+			SQLiteDataSource source = customDateFormatSource(format);
+			Database db = Database.with(source, DatabaseType.SQLITE).timeZone(zone).build();
+			recreateTemporalTable(db);
+			recreateTable(db, "pyranid_sqlite_temporal_text", "CREATE TABLE pyranid_sqlite_temporal_text (value TEXT)");
+			// With a UTC calendar, Xerial writes the UTC clock time.
+			for (String insert : List.of("INSERT INTO pyranid_sqlite_temporals VALUES (1, ?)", "INSERT INTO pyranid_sqlite_temporal_text VALUES (?)")) {
+				try (Connection connection = source.getConnection();
+						 PreparedStatement statement = connection.prepareStatement(insert)) {
+					statement.setTimestamp(1, Timestamp.from(written.toInstant(ZoneOffset.UTC)), utc);
+					statement.executeUpdate();
+				}
+			}
+			Assertions.assertEquals(zoned ? "2024-01-15T10:45:56.000000123Z" : "2024-01-15T10:45:56.000000123",
+					temporalQuery(db, 1).fetchObject(String.class).orElseThrow(), format);
+			// Without a zone, the driver reads the clock time in the JVM zone. The database zone here is the JVM zone.
+			Instant instant = zoned ? written.toInstant(ZoneOffset.UTC) : written.atZone(zone).toInstant();
+			LocalDateTime local = instant.atZone(zone).toLocalDateTime();
+			assertTemporalTargets(db, 1, instant, instant.atZone(zone).toOffsetDateTime(), local, zone, false);
+			for (String sql : List.of("SELECT value FROM pyranid_sqlite_temporal_text", "SELECT MAX(value) FROM pyranid_sqlite_temporals"))
+				assertScalarTemporalTargets(db, sql, local, zone);
+		}
+	}
+
+	@Test
+	public void testSqliteDefaultDateFormatReadsCharacterScalarsStrictly() {
+		// Xerial reports its default format whether or not one is configured. Either way, scalar java.time reads of a
+		// TEXT column or an expression keep the strict ISO rules.
+		for (String format : new String[]{null, "yyyy-MM-dd HH:mm:ss.SSS"}) {
+			SQLiteConfig config = new SQLiteConfig();
+			if (format != null) config.setDateStringFormat(format);
+			SQLiteDataSource source = new SQLiteDataSource(config);
+			source.setUrl("jdbc:sqlite:" + this.tempDir.resolve("default-" + UUID.randomUUID() + ".db"));
+			Database db = Database.with(source, DatabaseType.SQLITE).timeZone(ZoneOffset.UTC).build();
+			recreateTemporalTable(db);
+			recreateTable(db, "pyranid_sqlite_temporal_text", "CREATE TABLE pyranid_sqlite_temporal_text (id INTEGER PRIMARY KEY, value TEXT)");
+			List<String> texts = List.of("2024-02-30 12:34:56.123", "2024-03-10 13:30:00.123 trailing",
+					"2024-03-10 13:30:00.123456789", "2024-11-03 22:30:00.123+05:00");
+			for (int id = 1; id <= texts.size(); id++) {
+				insertTemporal(db, id, texts.get(id - 1));
+				db.query("INSERT INTO pyranid_sqlite_temporal_text VALUES (:id, :value)").bind("id", id).bind("value", texts.get(id - 1)).execute();
+			}
+			for (String sql : List.of("SELECT value FROM pyranid_sqlite_temporal_text WHERE id = :id",
+					"SELECT MAX(value) FROM pyranid_sqlite_temporals WHERE id = :id",
+					"SELECT COALESCE(value, '') FROM pyranid_sqlite_temporals WHERE id = :id")) {
+				for (int id : new int[]{1, 2})
+					for (Class<?> target : List.of(LocalDate.class, LocalTime.class, LocalDateTime.class, Instant.class,
+							OffsetDateTime.class, ZonedDateTime.class))
+						Assertions.assertThrows(DatabaseException.class, () -> db.query(sql).bind("id", id).fetchObject(target),
+								format + ": " + sql + " " + id + " -> " + target.getSimpleName());
+				// The driver would read nine fractional digits as milliseconds, rolling the date over.
+				Assertions.assertEquals(LocalDate.of(2024, 3, 10), db.query(sql).bind("id", 3).fetchObject(LocalDate.class).orElseThrow(), sql);
+				Assertions.assertThrows(DatabaseException.class, () -> db.query(sql).bind("id", 3).fetchObject(LocalTime.class), sql);
+				Assertions.assertEquals(ZoneOffset.ofHours(5),
+						db.query(sql).bind("id", 4).fetchObject(ZonedDateTime.class).orElseThrow().getZone(), sql);
+			}
+		}
+	}
+
+	@Test
+	public void testSharedMapperLooksUpEachResultsSqliteDateFormat() throws Exception {
+		// One mapper remembers one cursor's format. Each new result looks up its own connection's format.
+		ResultSetMapper shared = ResultSetMapper.withPlanCachingEnabled(true).build();
+		SQLiteDataSource slashSource = customDateFormatSource("yyyy/MM/dd HH:mm:ss");
+		Database slash = Database.with(slashSource, DatabaseType.SQLITE).timeZone(ZoneOffset.UTC).resultSetMapper(shared).build();
+		Database standard = Database.with(dataSource(), DatabaseType.SQLITE).timeZone(ZoneOffset.UTC).resultSetMapper(shared).build();
+		LocalDateTime local = LocalDateTime.of(2024, 11, 3, 13, 30);
+		for (Database db : List.of(slash, standard))
+			recreateTable(db, "pyranid_sqlite_temporal_text", "CREATE TABLE pyranid_sqlite_temporal_text (value TEXT)");
+		try (Connection connection = slashSource.getConnection();
+				 PreparedStatement statement = connection.prepareStatement("INSERT INTO pyranid_sqlite_temporal_text VALUES (?)")) {
+			statement.setTimestamp(1, Timestamp.valueOf(local));
+			statement.executeUpdate();
+		}
+		standard.query("INSERT INTO pyranid_sqlite_temporal_text VALUES (:value)").bind("value", "2024-02-30 12:34:56.123").execute();
+		for (int round = 0; round < 2; round++) {
+			Assertions.assertEquals(local, slash.query("SELECT value FROM pyranid_sqlite_temporal_text")
+					.fetchObject(LocalDateTime.class).orElseThrow());
+			Assertions.assertEquals(local.toLocalDate(), slash.query("SELECT value FROM pyranid_sqlite_temporal_text")
+					.fetchObject(LocalDate.class).orElseThrow());
+			// These targets read the format the mapper looked up for the result, so a stale format would show here.
+			for (Class<?> target : List.of(LocalDateTime.class, LocalDate.class, LocalTime.class))
+				Assertions.assertThrows(DatabaseException.class, () -> standard.query("SELECT value FROM pyranid_sqlite_temporal_text")
+						.fetchObject(target), target.getSimpleName());
+		}
+	}
+
+	@Test
+	public void testXerialWritesPyranidsTimestampFormOnlyUnderFormatsFoundAbleTo() {
+		// Pyranid reads its own timestamp text as ISO-8601 only under a format it finds unable to write that form.
+		// Check that finding against Xerial's own printer, over generated formats, instants, zones and locales.
+		Pattern bound = Pattern.compile("[+-]?\\d{4,}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{9}Z?");
+		List<String> fields = List.of("yyyy", "yy", "y", "yyyyy", "M", "MM", "MMM", "d", "dd", "D", "DD", "DDD", "H", "HH",
+				"h", "hh", "k", "K", "m", "mm", "s", "ss", "S", "SS", "SSS", "SSSSSS", "SSSSSSSSS", "X", "XX", "XXX", "Z", "ZZ",
+				"ZZZ", "z", "a", "E", "w", "W", "F", "G", "-", "'T'", ":", ".", " ", "/", "'Z'", "'000000'", "'0'", "''", "+",
+				"'xx'", "yyyyyy");
+		List<Date> instants = new ArrayList<>();
+		for (String instant : List.of("2024-11-23T13:45:56.789Z", "2024-01-02T03:04:05.006Z", "2024-02-14T22:45:56.045Z",
+				"2024-11-23T10:45:56.789Z", "2024-01-15T00:00:00.000Z", "2024-12-31T23:59:59.999Z", "+12345-06-07T08:09:10.011Z",
+				"0099-05-05T05:05:05.005Z", "+12345678-11-29T22:45:56.789Z", "+123456789-12-23T13:45:56.789Z"))
+			instants.add(Date.from(Instant.parse(instant)));
+		Random random = new Random(20261205L);
+		for (int i = 0; i < 24; i++) instants.add(new Date(random.nextLong(-62135596800000L, 400000000000000L)));
+		List<TimeZone> zones = List.of(TimeZone.getTimeZone("UTC"), TimeZone.getTimeZone("Etc/UTC"),
+				TimeZone.getTimeZone("America/New_York"), TimeZone.getTimeZone("Asia/Kolkata"));
+		// Dzongkha's short name for December is "12", and Estonian's short name for Tuesday is "T".
+		List<Locale> locales = List.of(Locale.ROOT, Locale.forLanguageTag("ar-EG"), Locale.forLanguageTag("dz"),
+				Locale.forLanguageTag("et"));
+		// Formats that write the form for some of these instants, then mutations of Pyranid's own pattern.
+		Set<String> formats = new LinkedHashSet<>(List.of("yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSSZZ", "yyyy-dd-MM'T'HH:mm:ss.SSSSSSSSSZZ",
+				"yyyy-MM-dd'T'h:mm:ss.SSSSSSSSSX", "yyyy-MM-dd'T'h:mm:s.SSSSSSSSS", "yyyy-MM-D'T'HH:mm:ss.SSSSSSSSS",
+				"yyyy-MM-DD'T'HH:mm:s.SSSSSSSSS", "yyyy-M-dd'T'h:mm:ss.SSSSSSSSS", "yyyyy-MM-dd'T'HH:mm:ss.SSSS'x'yyyy",
+				"yyyy-MM-dd'T'HH:mm:ss.SSS'000000'", "yyyy-MM-dd'T'kk:mm:ss.SSSSSSSSSXX", "yyyy-MMM-dd'T'HH:mm:ss.SSSSSSSSS",
+				"yyyy-MM-ddEHH:mm:ss.SSSSSSSSS", "'xxxx'yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS", "'xxxx'yyyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS",
+				"Xyyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS", "ZZZyyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS", "EEEyyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS"));
+		while (formats.size() < 1500) {
+			List<String> parts = new ArrayList<>(List.of("yyyy", "-", "MM", "-", "dd", "'T'", "HH", ":", "mm", ":", "ss", ".", "SSSSSSSSS"));
+			for (int edits = 1 + random.nextInt(2); edits > 0; edits--) {
+				int at = random.nextInt(parts.size());
+				String part = fields.get(random.nextInt(fields.size()));
+				switch (random.nextInt(3)) {
+					case 0 -> parts.set(at, part);
+					case 1 -> parts.add(at, part);
+					default -> parts.remove(at);
+				}
+			}
+			formats.add(String.join("", parts));
+		}
+		int written = 0;
+		for (String format : formats) {
+			boolean writes = false;
+			for (TimeZone zone : zones)
+				for (Locale locale : locales) {
+					FastDateFormat printer;
+					try {
+						printer = FastDateFormat.getInstance(format, zone, locale);
+					} catch (IllegalArgumentException rejected) {
+						continue;
+					}
+					for (Date instant : instants) {
+						String text;
+						try {
+							text = printer.format(instant);
+						} catch (RuntimeException unprintable) {
+							continue;
+						}
+						writes |= bound.matcher(text).matches();
+					}
+				}
+			if (writes) {
+				written++;
+				Assertions.assertTrue(SqliteTimestampText.mayBeWrittenUnder(format), format);
+			}
+		}
+		Assertions.assertTrue(written >= 50 && written <= formats.size() - 50, "sweep must cover both outcomes: " + written);
+	}
+
+	@Test
+	public void testSqliteStrictScalarTextReadsLookUpTheDateFormatOncePerResult() throws Exception {
+		LocalDateTime local = LocalDateTime.parse("2026-11-29T10:15:30.123456789");
+		for (String format : new String[]{null, "yyyy/MM/dd HH:mm:ss"}) {
+			SQLiteConfig config = new SQLiteConfig();
+			if (format != null) {
+				config.setDateClass("TEXT");
+				config.setDateStringFormat(format);
+			}
+			SQLiteDataSource nativeSource = new SQLiteDataSource(config);
+			nativeSource.setUrl("jdbc:sqlite:" + this.tempDir.resolve("lookups-" + UUID.randomUUID() + ".db"));
+			AtomicInteger unwraps = new AtomicInteger();
+			Database db = Database.with(SqliteDateFormatFixtures.wrapped(nativeSource, unwraps), DatabaseType.SQLITE).build();
+			recreateTable(db, "pyranid_sqlite_temporal_text", "CREATE TABLE pyranid_sqlite_temporal_text (id INTEGER PRIMARY KEY, value TEXT)");
+			for (int id = 1; id <= 20; id++)
+				db.query("INSERT INTO pyranid_sqlite_temporal_text VALUES (:id, :value)").bind("id", id).bind("value", local.plusDays(id)).execute();
+			unwraps.set(0);
+			Assertions.assertEquals(local.plusDays(1), db.query("SELECT value FROM pyranid_sqlite_temporal_text WHERE id = 1")
+					.fetchObject(LocalDateTime.class).orElseThrow());
+			int oneRow = unwraps.getAndSet(0);
+			Assertions.assertTrue(oneRow > 0, "the strict text path must check for a custom format");
+			Assertions.assertEquals(20, db.query("SELECT value FROM pyranid_sqlite_temporal_text ORDER BY id")
+					.fetchList(LocalDateTime.class).size());
+			Assertions.assertEquals(oneRow, unwraps.get(), "twenty rows must share one format lookup");
+			if (format == null) continue;
+			// Text in the custom format takes the driver path, which, as in 4.9, looks the format up again for each row.
+			recreateTable(db, "pyranid_sqlite_driver_text", "CREATE TABLE pyranid_sqlite_driver_text (id INTEGER PRIMARY KEY, value TEXT)");
+			List<LocalDateTime> expected = new ArrayList<>();
+			try (Connection connection = nativeSource.getConnection();
+					 PreparedStatement statement = connection.prepareStatement("INSERT INTO pyranid_sqlite_driver_text VALUES (?, ?)")) {
+				for (int id = 1; id <= 20; id++) {
+					expected.add(LocalDateTime.of(2024, 11, 3, 13, 30).plusDays(id));
+					statement.setInt(1, id);
+					statement.setTimestamp(2, Timestamp.valueOf(expected.get(id - 1)));
+					statement.executeUpdate();
+				}
+			}
+			unwraps.set(0);
+			Assertions.assertEquals(expected, db.query("SELECT value FROM pyranid_sqlite_driver_text ORDER BY id")
+					.fetchList(LocalDateTime.class));
+			Assertions.assertTrue(unwraps.get() <= 21 * oneRow, "twenty driver-path rows: " + unwraps.get());
 		}
 	}
 
@@ -464,6 +868,34 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 
 	private Query temporalQuery(Database db, int id) {
 		return db.query("SELECT value FROM pyranid_sqlite_temporals WHERE id = :id").bind("id", id);
+	}
+
+	private SQLiteDataSource customDateFormatSource(String format) {
+		SQLiteConfig config = new SQLiteConfig();
+		config.setDateClass("TEXT");
+		config.setDateStringFormat(format);
+		SQLiteDataSource source = new SQLiteDataSource(config);
+		source.setUrl("jdbc:sqlite:" + this.tempDir.resolve("custom-" + UUID.randomUUID() + ".db"));
+		return source;
+	}
+
+	private static <T> T driverReading(DataSource source, String sql, Class<T> type) throws SQLException {
+		try (Connection connection = source.getConnection();
+				 PreparedStatement statement = connection.prepareStatement(sql);
+				 ResultSet resultSet = statement.executeQuery()) {
+			Assertions.assertTrue(resultSet.next(), sql);
+			return resultSet.getObject(1, type);
+		}
+	}
+
+	private void assertScalarTemporalTargets(Database db, String sql, LocalDateTime local, ZoneId zone) {
+		Instant instant = local.atZone(zone).toInstant();
+		Assertions.assertEquals(local, db.query(sql).fetchObject(LocalDateTime.class).orElseThrow(), sql);
+		Assertions.assertEquals(local.toLocalDate(), db.query(sql).fetchObject(LocalDate.class).orElseThrow(), sql);
+		Assertions.assertEquals(instant, db.query(sql).fetchObject(Instant.class).orElseThrow(), sql);
+		Assertions.assertEquals(instant.atZone(zone).toOffsetDateTime(), db.query(sql).fetchObject(OffsetDateTime.class).orElseThrow(), sql);
+		Assertions.assertEquals(instant.atZone(zone), db.query(sql).fetchObject(ZonedDateTime.class).orElseThrow(), sql);
+		Assertions.assertEquals(Timestamp.from(instant), db.query(sql).fetchObject(Timestamp.class).orElseThrow(), sql);
 	}
 
 	private void assertTemporalTargets(Database db, int id, Instant instant, OffsetDateTime offset,

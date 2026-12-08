@@ -41,7 +41,7 @@ class StatementExecutionTests {
             closes.incrementAndGet();
             clock.addAndGet(20);
         }, DatabaseType.GENERIC, GenericDialect.INSTANCE);
-        StatementContext<Void> context = StatementContext.with(Statement.of("lease", "SELECT 1"), database).build();
+        StatementContext<Void> context = StatementContext.<Void>with(Statement.of("lease", "SELECT 1"), database).build();
         StatementExecution lease = new StatementExecution(context, connections, new MetricsCollectorDispatcher(new MetricsCollector() {
             @Override public void didReleaseStatementConnection(StatementContext<?> context, Duration held) {
                 clock.addAndGet(500);
@@ -79,7 +79,7 @@ class StatementExecutionTests {
             Database database = Database.with(source, DatabaseType.GENERIC).build();
             StatementConnections connections = new StatementConnections(source, Optional::empty,
                     value -> closes.incrementAndGet(), DatabaseType.GENERIC, GenericDialect.INSTANCE);
-            StatementContext<Void> context = StatementContext.with(Statement.of("lease", "SELECT 1"), database).build();
+            StatementContext<Void> context = StatementContext.<Void>with(Statement.of("lease", "SELECT 1"), database).build();
             StatementExecution lease = new StatementExecution(context, connections,
                     new MetricsCollectorDispatcher(new MetricsCollector() {
                         @Override public void didFailToAcquireStatementConnection(StatementContext<?> context,
@@ -120,7 +120,7 @@ class StatementExecutionTests {
             releases.incrementAndGet();
             throw cleanup;
         }, DatabaseType.GENERIC, GenericDialect.INSTANCE);
-        StatementContext<Void> context = StatementContext.with(Statement.of("lease", "SELECT 1"), database).build();
+        StatementContext<Void> context = StatementContext.<Void>with(Statement.of("lease", "SELECT 1"), database).build();
         StatementExecution lease = new StatementExecution(context, connections, new MetricsCollectorDispatcher(null));
         lease.acquire("test");
         AssertionError primary = new AssertionError("operation");

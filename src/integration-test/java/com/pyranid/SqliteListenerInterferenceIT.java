@@ -123,7 +123,7 @@ class SqliteListenerInterferenceIT {
 	}
 
 	@Test
-	void ownerCompletionChecksContinuityForBothCommitAndRollbackOnlyWithoutRetry() {
+	void ownerCompletionReportsTheEndedTransactionForCommitAndRollbackOnlyWithoutRetry() {
 		var retryPolicy = RetryPolicy.ofMaxAttempts(2, RetryPolicy.Backoff.fixed(Duration.ZERO), failure -> {
 			throw new AssertionError("An uncertain SQLite outcome reached the retry policy", failure);
 		});
@@ -141,23 +141,27 @@ class SqliteListenerInterferenceIT {
 			assertEquals("SQLite ended the transaction before completion", refusal.getMessage());
 			assertSame(original.get(), refusal.getCause());
 			assertSame(listenerFailure, original.get().getCause());
+			// The commit's check found the transaction ended, so no rollback follows. A rollback-only completion does not check
+			// first: SQLite refuses its rollback, and the check that follows explains the refusal.
+			assertEquals(rollbackOnly ? List.of("Unable to roll back transaction") : List.of(),
+					List.of(refusal.getSuppressed()).stream().map(Throwable::getMessage).toList());
 			assertEquals(List.of(TransactionResult.IN_DOUBT), completions);
 			assertEquals(List.of(1), storedIds());
 		}
 	}
 
 	@Test
-	void completionChecksAgainOnceAnInterruptThatBlockedTheCheckHasCleared() {
-		assertCompletionChecksAgainAfterInterrupt();
+	void completionExplainsTheRefusedRollbackOnceAnInterruptThatBlockedTheCheckHasCleared() {
+		assertCompletionExplainsRefusedRollbackAfterInterrupt();
 	}
 
 	@Test
-	void opaqueWrapperCompletionChecksAgainOnceAnInterruptHasCleared() {
+	void opaqueWrapperCompletionExplainsTheRefusedRollbackOnceAnInterruptHasCleared() {
 		hideNativeConnection = true;
-		assertCompletionChecksAgainAfterInterrupt();
+		assertCompletionExplainsRefusedRollbackAfterInterrupt();
 	}
 
-	private void assertCompletionChecksAgainAfterInterrupt() {
+	private void assertCompletionExplainsRefusedRollbackAfterInterrupt() {
 		String countTo1000 = "WITH RECURSIVE numbers(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM numbers LIMIT 1000) SELECT value FROM numbers";
 		String interruptedWrite = "WITH RECURSIVE numbers(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM numbers LIMIT 1000) "
 				+ "INSERT INTO entries SELECT value + 100 FROM numbers";
@@ -180,6 +184,44 @@ class SqliteListenerInterferenceIT {
 		var refusal = outcome.getFailure().orElseThrow();
 		assertEquals("SQLite ended the transaction before completion", refusal.getMessage());
 		assertSame(original.get(), refusal.getCause());
+		// SQLite refused the completion rollback. The check that followed could run and explained why.
+		assertEquals(List.of("Unable to roll back transaction"),
+				List.of(refusal.getSuppressed()).stream().map(Throwable::getMessage).toList());
+		assertEquals(List.of(1), storedIds());
+	}
+
+	@Test
+	void withSavepointCatchAndContinueKeepsTheCaughtFailureAsEveryRefusalsCause() {
+		assertWithSavepointCatchAndContinueKeepsTheCause();
+	}
+
+	@Test
+	void opaqueWrapperWithSavepointCatchAndContinueKeepsTheCaughtFailureAsEveryRefusalsCause() {
+		hideNativeConnection = true;
+		assertWithSavepointCatchAndContinueKeepsTheCause();
+	}
+
+	private void assertWithSavepointCatchAndContinueKeepsTheCause() {
+		AtomicReference<DatabaseException> caught = new AtomicReference<>();
+		AtomicReference<DatabaseException> next = new AtomicReference<>();
+		var outcome = database.transactionWithOutcome(() -> {
+			database.query("INSERT INTO entries VALUES (2)").execute();
+			Transaction tx = database.currentTransaction().orElseThrow();
+			caught.set(assertThrows(DatabaseException.class,
+					() -> tx.withSavepoint(() -> database.query("INSERT OR ROLLBACK INTO entries VALUES (1)").execute())));
+			next.set(assertThrows(DatabaseException.class, () -> database.query("INSERT INTO entries VALUES (3)").execute()));
+		});
+		// Recovery rolls back without checking first, so it keeps the statement that ended the transaction as the cause of
+		// what follows: the refused rollback to the savepoint, the next statement and the outcome.
+		var original = caught.get();
+		var ended = List.of(original.getSuppressed()).stream()
+				.filter(suppressed -> "SQLite ended the transaction before completion".equals(suppressed.getMessage())).toList();
+		assertFalse(ended.isEmpty(), () -> List.of(original.getSuppressed()).toString());
+		for (var refusal : ended) assertSame(original, refusal.getCause());
+		assertEquals("SQLite ended the transaction before completion", next.get().getMessage());
+		assertSame(original, next.get().getCause());
+		assertEquals(TransactionResult.IN_DOUBT, outcome.getResult());
+		assertSame(original, outcome.getFailure().orElseThrow().getCause());
 		assertEquals(List.of(1), storedIds());
 	}
 

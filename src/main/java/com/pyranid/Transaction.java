@@ -49,17 +49,30 @@ import static java.util.Objects.requireNonNull;
  * Note that commit and rollback operations are controlled internally by {@link Database}.
  * <p>
  * SQLite transactions using the Xerial driver observe implicit full rollbacks. Further Pyranid JDBC operations
- * and commit are refused after such a rollback. Because another listener can interrupt delivery, Pyranid also checks
+ * and commit are refused after such a rollback. The same listener observes a commit before Pyranid's own, sent as SQL text
+ * or through an unguarded handle. That commit ended the transaction and made its work so far durable, so Pyranid refuses
+ * further JDBC operations and its own commit, rolls back whatever transaction is still open at completion, and reports
+ * {@link TransactionResult#IN_DOUBT}. Because another listener can interrupt delivery, Pyranid also checks
  * engine transaction state after a failed operation or exposure to unguarded JDBC. Loss of the transaction without a
  * rollback notification results in {@link TransactionResult#IN_DOUBT}. Lock contention or a pending interrupt can delay the
  * check. Pyranid then refuses each step that needs it, with the driver's failure as the cause, until the check can run
  * or, outside an unguarded JDBC callback, a rollback to an existing savepoint succeeds.
- * A refusal undoes nothing: changes from a statement that already ran stay in the transaction. A successful physical
- * rollback at completion settles the check. If a wrapper hides the driver's listener, an observed
+ * A refusal undoes nothing: changes from a statement that already ran stay in the transaction. A successful rollback, at
+ * completion or to an existing savepoint, settles the check, so Pyranid does not check before rolling back. Inside an
+ * unguarded JDBC callback, managed steps after a savepoint rollback still check first. A successful completion rollback
+ * also settles a check that failed in an unknown way, provided the driver's listener is installed, the transaction used
+ * no unguarded JDBC handle, and no guarded {@code Statement.executeUpdate} or {@code executeLargeUpdate} of SQL text failed
+ * with anything but a {@code SQLException}. A commit listener that throws an unchecked exception before Pyranid's hides the
+ * commit, which SQLite can follow with a new transaction in the same call. Unless a later statement in that text fails and
+ * SQLite's {@code SQLException} replaces it, it causes such a failure, so it also leaves a successful rollback
+ * {@link TransactionResult#IN_DOUBT}. Pyranid checks after a rollback only to explain a failure that
+ * can mean SQLite had already ended the transaction. If a wrapper hides the driver's listener, an observed
  * JDBC failure likewise blocks further work until a successful rollback to an existing savepoint or the end of
  * the transaction. A proven full rollback reports {@link TransactionResult#ROLLED_BACK}. JDBC callbacks must stop
  * using their borrowed handles when the underlying transaction ends. An unguarded handle can autocommit a subsequent
- * write, leaving the managed transaction outcome {@link TransactionResult#IN_DOUBT}.
+ * write, leaving the managed transaction outcome {@link TransactionResult#IN_DOUBT}. Without the driver's listener, an
+ * unguarded handle can also commit and begin again unseen, so a transaction whose callback received one reports
+ * {@link TransactionResult#IN_DOUBT} even after a successful completion rollback.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 1.0.0
@@ -89,7 +102,7 @@ public final class Transaction {
 	@NonNull
 	private final DatabaseType databaseType;
 	@NonNull
-	private final List<@NonNull Consumer<TransactionResult>> postTransactionOperations;
+	private final List<@NonNull Consumer<? super TransactionResult>> postTransactionOperations;
 	@NonNull
 	private final ReentrantLock connectionLock;
 	private final TransactionRetrySafety retrySafety;
@@ -103,8 +116,9 @@ public final class Transaction {
 	// Lifecycle coordination never holds this lock across JDBC or application callbacks.
 	private final ReentrantLock lifecycleLock;
 	private volatile CompletionPhase completionPhase;
+	// Set when the commit failed and its failure or SQLite shows that it did not apply.
 	@NonNull
-	private final AtomicBoolean commitSerializationFailure;
+	private final AtomicBoolean commitNotApplied;
 	// Set at the actual JDBC dispatch and acknowledgment boundaries, independently of completion diagnostics.
 	private volatile boolean physicalCommitAttempted;
 	private volatile boolean physicalCommitSucceeded;
@@ -116,7 +130,17 @@ public final class Transaction {
 	private SqliteRollbackMonitor sqliteRollbackMonitor;
 	@Nullable
 	private volatile Throwable sqliteJdbcFailure;
+	// Guarded by connectionLock. Every refusal that reports a commit before completion is this one instance.
+	@Nullable
+	private DatabaseException sqliteCommitRefusal;
 	private boolean opaqueSqliteSavepointRequired;
+	// Guarded by connectionLock. SQLite's outcome is known, but Xerial left its JDBC autocommit setting false with no
+	// transaction open, so cleanup must reset the connection.
+	private boolean sqliteResetRequired;
+	// Guarded by connectionLock. Under Xerial's explicit_readonly, a statement in a read-only transaction sets PRAGMA
+	// query_only, which Xerial clears only when it upgrades a DEFERRED transaction. Set from a successful begin until this
+	// transaction has turned it off.
+	private boolean sqliteQueryOnlyMayBeSet;
 	@Nullable
 	private Throwable metadataProtectionFailure;
 	private boolean completionValidationRequired;
@@ -159,7 +183,7 @@ public final class Transaction {
 		this.rollbackOnly = new AtomicBoolean(false);
 		this.lifecycleLock = new ReentrantLock();
 		this.completionPhase = CompletionPhase.ACTIVE;
-		this.commitSerializationFailure = new AtomicBoolean(false);
+		this.commitNotApplied = new AtomicBoolean(false);
 		this.physicalTransactionBeginState = PhysicalTransactionBeginState.NOT_STARTED;
 		this.physicalTransactionBeginFailure = null;
 		this.physicalRollbackPermitted = false;
@@ -249,8 +273,9 @@ public final class Transaction {
 		} catch (SQLException e) {
 			markRollbackOnlyIfActive();
 			DatabaseException wrapped = databaseException("Unable to roll back to savepoint", e);
+			DatabaseException ended = acquired ? sqliteTransactionEndedBeforeRollback(wrapped, e) : null;
 			if (acquired) recordSuspectFailure(wrapped);
-			throw wrapped;
+			throw ended == null ? wrapped : ended;
 		} catch (RuntimeException | Error e) {
 			markRollbackOnlyIfActive();
 			if (acquired) recordSuspectFailure(e);
@@ -331,7 +356,7 @@ public final class Transaction {
 	 * @since 4.1.0
 	 */
 	@NonNull
-	public <T> Optional<T> withSavepoint(@NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+	public <T> Optional<T> withSavepoint(@NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		requireNonNull(transactionalOperation);
 		enterSavepointScope();
 
@@ -339,10 +364,7 @@ public final class Transaction {
 			Savepoint savepoint = createJdbcSavepoint();
 
 			try {
-				Optional<T> returnValue = transactionalOperation.perform();
-
-				if (returnValue == null)
-					returnValue = Optional.empty();
+				Optional<T> returnValue = TransactionCoordinator.callbackResult(transactionalOperation.perform());
 
 				releaseSavepointAfterSuccess(savepoint);
 				return returnValue;
@@ -406,7 +428,7 @@ public final class Transaction {
 	 *
 	 * @param postTransactionOperation the post-transaction operation to add
 	 */
-	public void addPostTransactionOperation(@NonNull Consumer<TransactionResult> postTransactionOperation) {
+	public void addPostTransactionOperation(@NonNull Consumer<? super TransactionResult> postTransactionOperation) {
 		requireNonNull(postTransactionOperation);
 		this.lifecycleLock.lock();
 		try {
@@ -427,7 +449,7 @@ public final class Transaction {
 	 * @return {@code true} if the post-transaction operation was removed, {@code false} otherwise
 	 */
 	@NonNull
-	public Boolean removePostTransactionOperation(@NonNull Consumer<TransactionResult> postTransactionOperation) {
+	public Boolean removePostTransactionOperation(@NonNull Consumer<? super TransactionResult> postTransactionOperation) {
 		requireNonNull(postTransactionOperation);
 		assertNotCompleted("remove a post-transaction operation");
 		Object[] snapshot = this.postTransactionOperations.toArray();
@@ -468,8 +490,9 @@ public final class Transaction {
 	 * @return the list of post-transaction operations
 	 */
 	@NonNull
+	@SuppressWarnings("unchecked") // Each element accepts every TransactionResult, and the returned list cannot be modified.
 	public List<@NonNull Consumer<TransactionResult>> getPostTransactionOperations() {
-		return Collections.unmodifiableList(this.postTransactionOperations);
+		return (List<@NonNull Consumer<TransactionResult>>) (List<?>) Collections.unmodifiableList(this.postTransactionOperations);
 	}
 
 	/**
@@ -535,9 +558,13 @@ public final class Transaction {
 			TransactionCompletionValidation.validate(requireNonNull(this.connection), this.databaseType,
 					this.firstSuspectFailure, this.completionValidationRequired);
 
+			clearSqliteQueryOnlyIfSet();
+
 			LOGGER.finer("Committing transaction...");
 
 			long startTime = nanoTime();
+			SqliteRollbackMonitor monitor = this.sqliteRollbackMonitor;
+			SqliteRollbackMonitor.Notifications before = monitor == null ? null : monitor.notifications();
 
 			try {
 				this.physicalCommitAttempted = true;
@@ -545,10 +572,21 @@ public final class Transaction {
 				this.physicalCommitSucceeded = true;
 			} catch (SQLException e) {
 				// Classify only the driver's original failure, before wrapping, metrics, rollback or cleanup alter it.
-				this.commitSerializationFailure.set(TransactionCommitEvidence.provesSerializationAbort(e, this.databaseType.dialect()));
-				DatabaseException wrapped = databaseException("Unable to commit transaction", e);
-				getMetricsCollectorDispatcher().didFailToCommitPhysicalTransaction(this, getDatabaseType(), Duration.ofNanos(nanoTime() - startTime), wrapped);
-				throw wrapped;
+				SqliteRollbackMonitor.CommitFailure sqliteFailure = monitor == null
+						? SqliteRollbackMonitor.CommitFailure.UNKNOWN
+						: monitor.classifyCommitFailure(requireNonNull(before), e);
+				if (sqliteFailure != SqliteRollbackMonitor.CommitFailure.APPLIED) {
+					this.commitNotApplied.set(sqliteFailure == SqliteRollbackMonitor.CommitFailure.NOT_APPLIED
+							|| TransactionCommitEvidence.provesSerializationAbort(e, this.databaseType.dialect()));
+					DatabaseException wrapped = databaseException("Unable to commit transaction", e);
+					getMetricsCollectorDispatcher().didFailToCommitPhysicalTransaction(this, getDatabaseType(), Duration.ofNanos(nanoTime() - startTime), wrapped);
+					throw wrapped;
+				}
+				// SQLite committed, and Xerial's commit() then failed to begin the next transaction. Cleanup resets the connection.
+				this.physicalCommitSucceeded = true;
+				this.sqliteResetRequired = true;
+				LOGGER.fine(() -> format("SQLite committed the transaction, and the driver then failed to begin the next one (SQLite result code %d)",
+						e.getErrorCode()));
 			} catch (RuntimeException | Error e) {
 				getMetricsCollectorDispatcher().didFailToCommitPhysicalTransaction(this, getDatabaseType(), Duration.ofNanos(nanoTime() - startTime), e);
 				throw e;
@@ -561,8 +599,13 @@ public final class Transaction {
 		}
 	}
 
-	boolean didCommitFailWithSerializationFailure() {
-		return this.commitSerializationFailure.get();
+	/**
+	 * Whether the commit failed without applying, so that a successful rollback leaves nothing committed: a serialization
+	 * abort that the database reports only after rolling back, or on SQLite a {@code COMMIT} that left the transaction open
+	 * without the commit hook firing, when the listener could not have missed an earlier commit.
+	 */
+	boolean didCommitFailWithoutApplying() {
+		return this.commitNotApplied.get();
 	}
 
 	boolean didPhysicalCommitSucceed() {
@@ -598,6 +641,15 @@ public final class Transaction {
 		if (this.sqliteRollbackMonitor != null && this.sqliteJdbcFailure == null
 				&& this.sqliteRollbackMonitor.continuity() != SqliteRollbackMonitor.Continuity.USABLE)
 			this.sqliteJdbcFailure = failure;
+	}
+
+	/**
+	 * Records that a guarded {@code Statement.executeUpdate} or {@code executeLargeUpdate} of SQL text failed with anything but
+	 * a {@code SQLException}, for example because a commit listener threw before Pyranid's and hid the commit. SQLite runs
+	 * every statement in that text, so the same call can begin a new transaction that a check would accept.
+	 */
+	void recordSqliteDriverCallbackFailure() {
+		if (this.sqliteRollbackMonitor != null) this.sqliteRollbackMonitor.driverCallbackFailed();
 	}
 
 	void recordSqliteJdbcFailure(Throwable failure) {
@@ -663,42 +715,89 @@ public final class Transaction {
 				return;
 			}
 
-			// A check that lock contention or an interrupt kept from running falls through to the physical rollback. SQLite
-			// accepts ROLLBACK only inside a transaction, so its success is the evidence the check would have given. If a busy
-			// lock blocked the latest check, do not check again: that would wait out the busy timeout and prove no more. A
-			// shared-cache lock or a pending interrupt fails the check at once, so check again: it can show the transaction ended.
-			// Like any completion check, that one can still wait out a busy lock if SQLite must first load the schema.
-			if (!this.physicalCommitAttempted && this.sqliteRollbackMonitor != null
-					&& !this.sqliteRollbackMonitor.blockedByBusyLock()
-					&& this.sqliteRollbackMonitor.checkContinuity() == SqliteRollbackMonitor.Continuity.NO_TRANSACTION)
-				return; // Nothing remains to roll back. The coordinator retains the unknown outcome of the original work.
+			// SQLite accepts ROLLBACK only inside a transaction, so a successful rollback shows what a continuity check would: the
+			// transaction was still open. Check only to explain a rollback that fails. Checking first could wait out a busy lock
+			// again, for example on a connection that has not loaded the schema, and each failed attempt would spend its retry
+			// budget twice.
+			// After a commit the listener saw, the rollback below always runs. Whatever began since then is discarded, and if
+			// nothing is open, the rollback's failure joins the refusal.
+			boolean committedEarly = sqliteCommittedBeforeCompletion();
 
-			if (!this.physicalCommitAttempted && this.sqliteRollbackMonitor != null && this.sqliteRollbackMonitor.rolledBack()) {
+			if (!this.physicalCommitAttempted && !committedEarly && this.sqliteRollbackMonitor != null
+					&& this.sqliteRollbackMonitor.continuity() == SqliteRollbackMonitor.Continuity.NO_TRANSACTION) {
+				// An earlier check found nothing to roll back. Unless SQLite ended the transaction with nothing written, the
+				// coordinator retains the unknown outcome of the original work.
+				settleSqliteTransactionEndedWithNothingWritten();
+				return;
+			}
+
+			if (!this.physicalCommitAttempted && !committedEarly && this.sqliteRollbackMonitor != null
+					&& this.sqliteRollbackMonitor.rolledBack()) {
 				// SQLite has already ended the physical transaction. Unguarded JDBC work on the same handle
 				// can subsequently autocommit. A commit hook is enough to make replay unsafe, even if that
 				// commit ultimately failed. A redundant JDBC rollback cannot undo such work.
-				if (this.sqliteRollbackMonitor.workMayHaveCommitted())
+				if (this.sqliteRollbackMonitor.rolledBackDuringUnguardedJdbc() || sqliteCommitMayHaveGoneUnseen())
 					throw sqliteRefusal("Cannot establish that no work committed on the SQLite transaction connection");
 				return;
 			}
 
+			clearSqliteQueryOnlyIfSet();
+
 			LOGGER.finer("Rolling back transaction...");
 
 			long startTime = nanoTime();
+			SqliteRollbackMonitor monitor = this.sqliteRollbackMonitor;
+			SqliteRollbackMonitor.Notifications before = monitor == null ? null : monitor.notifications();
 
 			try {
 				requireNonNull(this.connection).rollback();
 				this.physicalRollbackSucceeded = true;
+				if (monitor != null) monitor.settleAfterCompletionRollback();
 			} catch (SQLException e) {
-				DatabaseException wrapped = databaseException("Unable to roll back transaction", e);
-				getMetricsCollectorDispatcher().didFailToRollbackPhysicalTransaction(this, getDatabaseType(), Duration.ofNanos(nanoTime() - startTime), wrapped);
-				throw wrapped;
+				if (monitor != null && monitor.rolledBackSince(requireNonNull(before))) {
+					// SQLite calls the rollback hook only from a rollback, and Xerial's rollback() begins the next transaction only
+					// after ROLLBACK succeeds, so the ROLLBACK applied and that begin failed. Cleanup resets the connection.
+					this.physicalRollbackSucceeded = true;
+					this.sqliteResetRequired = true;
+					monitor.settleAfterCompletionRollback();
+					LOGGER.fine(() -> format("SQLite rolled back the transaction, and the driver then failed to begin the next one (SQLite result code %d)",
+							e.getErrorCode()));
+				} else {
+					DatabaseException wrapped = databaseException("Unable to roll back transaction", e);
+					getMetricsCollectorDispatcher().didFailToRollbackPhysicalTransaction(this, getDatabaseType(), Duration.ofNanos(nanoTime() - startTime), wrapped);
+					if (sqliteCommittedBeforeCompletion()) {
+						// Nothing may be left to roll back, and the commit already explains the outcome.
+						DatabaseException refusal = uncertainSqliteRefusal();
+						refusal.addSuppressed(wrapped);
+						throw refusal;
+					}
+					if (sqliteTransactionEndedBefore(e)) {
+						// The rollback found nothing to roll back. If nothing was written either, the outcome is known.
+						if (settleSqliteTransactionEndedWithNothingWritten()) return;
+						DatabaseException refusal = uncertainSqliteRefusal();
+						refusal.addSuppressed(wrapped);
+						throw refusal;
+					}
+					throw wrapped;
+				}
 			} catch (RuntimeException | Error e) {
 				getMetricsCollectorDispatcher().didFailToRollbackPhysicalTransaction(this, getDatabaseType(), Duration.ofNanos(nanoTime() - startTime), e);
+				if (e instanceof RuntimeException && sqliteCommittedBeforeCompletion()) {
+					// A listener or wrapper failure does not change what committed, as with a driver failure above.
+					DatabaseException refusal = uncertainSqliteRefusal();
+					refusal.addSuppressed(e);
+					throw refusal;
+				}
 				throw e;
 			}
 			getMetricsCollectorDispatcher().didRollbackPhysicalTransaction(this, getDatabaseType(), Duration.ofNanos(nanoTime() - startTime));
 			LOGGER.finer("Transaction rolled back.");
+
+			// The rollback discarded only what was still open, so report why it cannot show that nothing committed. A check that
+			// failed has already been reported by the steps it refused.
+			if (sqliteCommittedBeforeCompletion() || (sqliteCommitMayHaveGoneUnseen()
+					&& requireNonNull(this.sqliteRollbackMonitor).continuity() == SqliteRollbackMonitor.Continuity.USABLE))
+				throw uncertainSqliteRefusal();
 		} finally {
 			getConnectionLock().unlock();
 		}
@@ -772,10 +871,16 @@ public final class Transaction {
 
 	private void checkSqliteTransaction(boolean recoveringToSavepoint) {
 		if (this.sqliteRollbackMonitor == null) return;
-		SqliteRollbackMonitor.Continuity continuity = this.sqliteRollbackMonitor.checkContinuity();
+		// SQLite accepts a rollback to a savepoint only inside the transaction that holds it, so a successful one shows what a
+		// check would. Recovery therefore acts on what earlier checks found and checks only if the rollback fails.
+		// A commit the listener saw ended the transaction and every savepoint in it, so no step, savepoint recovery included,
+		// can continue it, and no check can tell more. A rollback or failed check seen since does not change what committed.
+		if (sqliteCommittedBeforeCompletion()) throw uncertainSqliteRefusal();
+		SqliteRollbackMonitor.Continuity continuity = recoveringToSavepoint
+				? this.sqliteRollbackMonitor.continuity()
+				: this.sqliteRollbackMonitor.checkContinuity();
 		if (continuity == SqliteRollbackMonitor.Continuity.PENDING) {
-			// A successful rollback to an existing savepoint can itself establish continuity.
-			if (!recoveringToSavepoint) throw pendingSqliteRefusal();
+			throw pendingSqliteRefusal();
 		} else if (continuity != SqliteRollbackMonitor.Continuity.USABLE) {
 			// A successful rollback to an existing savepoint can establish continuity after a failed check.
 			if (!recoveringToSavepoint || continuity == SqliteRollbackMonitor.Continuity.NO_TRANSACTION)
@@ -785,23 +890,109 @@ public final class Transaction {
 		} else if (this.opaqueSqliteSavepointRequired) {
 			if (!recoveringToSavepoint)
 				throw sqliteRefusal("Cannot verify SQLite transaction continuity after a JDBC failure");
-		} else {
+		} else if (!recoveringToSavepoint) {
+			// Recovery has not checked, so it keeps the failure until the rollback succeeds or a check explains why it failed.
 			this.sqliteJdbcFailure = null;
 		}
 	}
 
+	/**
+	 * SQLite rejects {@code ROLLBACK} and {@code ROLLBACK TO} outside a transaction. After either fails in a way that can mean
+	 * the transaction was gone, checks whether SQLite had already ended it, unless an earlier check already recorded a result.
+	 * If SQLite had, returns the refusal that says so, with the rollback failure suppressed. Like any check, this one can wait
+	 * out a busy lock if SQLite must first load the schema.
+	 */
+	@Nullable
+	private DatabaseException sqliteTransactionEndedBeforeRollback(@NonNull DatabaseException rollbackFailure,
+																																 @NonNull SQLException failure) {
+		if (!sqliteTransactionEndedBefore(failure)) return null;
+		DatabaseException refusal = uncertainSqliteRefusal();
+		refusal.addSuppressed(rollbackFailure);
+		return refusal;
+	}
+
+	/** Whether a check after a failed {@code ROLLBACK} or {@code ROLLBACK TO} finds that SQLite had already ended the transaction. */
+	private boolean sqliteTransactionEndedBefore(@NonNull SQLException failure) {
+		SqliteRollbackMonitor monitor = this.sqliteRollbackMonitor;
+		// After a commit attempt, a missing transaction can mean the commit went through.
+		if (monitor == null || this.physicalCommitAttempted) return false;
+		monitor.requireCheck();
+		// Xerial's rollback() begins the next transaction after ROLLBACK succeeds. A lock or interrupt that fails that BEGIN
+		// leaves no transaction, and a check would then blame SQLite for ending the one the rollback itself ended.
+		if (!SqliteRollbackMonitor.mayReportMissingTransaction(failure)) return false;
+		return monitor.checkContinuity() == SqliteRollbackMonitor.Continuity.NO_TRANSACTION;
+	}
+
+	/**
+	 * Under Xerial's {@code explicit_readonly}, a read-only connection makes Xerial turn on SQLite's {@code query_only} at
+	 * the transaction's first statement, and it stays on: see {@link SqliteTransactionReset#clearQueryOnly(Connection)}.
+	 * Xerial's {@code commit()} and {@code rollback()} then fail to begin the next transaction under an {@code IMMEDIATE} or
+	 * {@code EXCLUSIVE} {@code transaction_mode}, after completing this one, so turn it off first. It is turned off before
+	 * the completion, not after, because nothing then runs before the completion's own statement. If this fails, the
+	 * completion still runs, and cleanup tries again before it restores the read-only setting.
+	 */
+	private void clearSqliteQueryOnlyIfSet() {
+		if (!this.sqliteQueryOnlyMayBeSet) return;
+		try {
+			SqliteTransactionReset.clearQueryOnly(requireNonNull(this.connection));
+			this.sqliteQueryOnlyMayBeSet = false;
+		} catch (SQLException | RuntimeException e) {
+			LOGGER.fine("Unable to turn off SQLite's query_only setting before completion; cleanup tries again");
+		}
+	}
+
+	/**
+	 * At completion, after a check found that SQLite had ended the transaction, settles the outcome as rolled back if the
+	 * listener shows that nothing was written: see {@link SqliteRollbackMonitor#endedWithNothingWritten()}. Under
+	 * {@code explicit_readonly}, Xerial ends a {@code DEFERRED} transaction at its first read-write statement and begins
+	 * again with {@code BEGIN IMMEDIATE}, which can fail on another connection's lock. Xerial's JDBC autocommit setting is
+	 * then still false, so cleanup resets the connection.
+	 */
+	private boolean settleSqliteTransactionEndedWithNothingWritten() {
+		SqliteRollbackMonitor monitor = this.sqliteRollbackMonitor;
+		if (monitor == null || this.physicalCommitAttempted || !monitor.endedWithNothingWritten()) return false;
+		monitor.settleEndedWithNothingWritten();
+		this.sqliteResetRequired = true;
+		LOGGER.fine("SQLite ended the transaction with nothing written, so nothing committed");
+		return true;
+	}
+
 	boolean sqliteOutcomeUncertain() {
-		return this.sqliteRollbackMonitor != null && this.sqliteRollbackMonitor.continuity() != SqliteRollbackMonitor.Continuity.USABLE;
+		return this.sqliteRollbackMonitor != null && (this.sqliteRollbackMonitor.continuity() != SqliteRollbackMonitor.Continuity.USABLE
+				|| sqliteCommittedBeforeCompletion() || sqliteCommitMayHaveGoneUnseen());
+	}
+
+	/**
+	 * Whether the listener saw a commit before Pyranid sent its own. That commit ended the managed transaction, so its work up
+	 * to then has committed, whatever the completion does.
+	 */
+	private boolean sqliteCommittedBeforeCompletion() {
+		return this.sqliteRollbackMonitor != null && !this.physicalCommitAttempted && this.sqliteRollbackMonitor.commitObserved();
+	}
+
+	/**
+	 * Whether a commit could have escaped the listener, so a rollback cannot show that nothing committed. A commit Pyranid
+	 * sends itself settles the outcome either way.
+	 */
+	private boolean sqliteCommitMayHaveGoneUnseen() {
+		return this.sqliteRollbackMonitor != null && !this.physicalCommitAttempted && this.sqliteRollbackMonitor.commitMayHaveGoneUnseen();
 	}
 
 	DatabaseException uncertainSqliteRefusal() {
 		SqliteRollbackMonitor monitor = requireNonNull(this.sqliteRollbackMonitor);
-		String message = monitor.continuity() == SqliteRollbackMonitor.Continuity.NO_TRANSACTION
-				? "SQLite ended the transaction before completion"
-				: "Cannot verify SQLite transaction continuity";
+		boolean committed = sqliteCommittedBeforeCompletion();
+		// Each refused step, the refused commit and the completion rollback report the same commit, so they throw one
+		// refusal. The completion then neither suppresses it onto itself nor loses it under an unrelated failure.
+		if (committed && this.sqliteCommitRefusal != null) return this.sqliteCommitRefusal;
+		String message;
+		if (committed) message = "SQLite committed the transaction before completion";
+		else if (monitor.continuity() == SqliteRollbackMonitor.Continuity.NO_TRANSACTION) message = "SQLite ended the transaction before completion";
+		else if (monitor.continuity() == SqliteRollbackMonitor.Continuity.INCONCLUSIVE) message = "Cannot verify SQLite transaction continuity";
+		else message = "Cannot establish that no work committed on the SQLite transaction connection";
 		DatabaseException refusal = sqliteRefusal(message);
 		Throwable checkFailure = monitor.checkFailure();
 		if (checkFailure != null && checkFailure != this.sqliteJdbcFailure) refusal.addSuppressed(checkFailure);
+		if (committed) this.sqliteCommitRefusal = refusal;
 		return refusal;
 	}
 
@@ -833,8 +1024,54 @@ public final class Transaction {
 
 	boolean requiresDiscardAfterSqliteRollback() {
 		// Xerial's JDBC autocommit setting can still be false after SQLite ended the transaction.
-		return sqliteOutcomeUncertain() || (this.sqliteRollbackMonitor != null && this.sqliteRollbackMonitor.rolledBack()
-				&& !this.physicalRollbackSucceeded);
+		return sqliteOutcomeUncertain() || this.sqliteResetRequired || (this.sqliteRollbackMonitor != null
+				&& this.sqliteRollbackMonitor.rolledBack() && !this.physicalRollbackSucceeded);
+	}
+
+	/**
+	 * Xerial keeps a transaction open whenever its JDBC autocommit setting is false, so a connection acquired with the setting
+	 * already false should hold one. If SQLite has none, the transaction would never begin, and each statement would commit
+	 * on its own. Whoever returned the connection left it so, and this transaction refuses it rather than repair it unseen.
+	 * Cleanup then resets the connection, as for any failed begin.
+	 */
+	private void checkSqliteTransactionAtBegin() {
+		SqliteRollbackMonitor.Probe probe = requireNonNull(this.sqliteRollbackMonitor).probeEngine();
+		if (probe.continuity() == SqliteRollbackMonitor.Continuity.USABLE) return;
+		if (probe.continuity() == SqliteRollbackMonitor.Continuity.NO_TRANSACTION)
+			throw new DatabaseException("SQLite has no transaction open on a connection acquired with autocommit disabled");
+		Throwable failure = probe.failure();
+		String message = "Cannot verify that SQLite has a transaction open on a connection acquired with autocommit disabled";
+		throw failure == null ? new DatabaseException(message)
+				: DatabaseException.wrapSafely(message, failure, this.databaseType.dialect(), null);
+	}
+
+	/**
+	 * Resets a SQLite connection that cleanup would otherwise discard, or throws. Xerial's {@code abort} does nothing, so a
+	 * discarded connection goes back to its pool as it is. After SQLite ends a transaction on its own, or Xerial fails to
+	 * begin the next one after a commit, a rollback or {@code setAutoCommit(false)}, Xerial's JDBC autocommit setting is false
+	 * but SQLite has no transaction open. A pool that sends a rollback, as HikariCP does after a statement such as a query,
+	 * then gets SQLite's refusal and returns the connection as it is, so the next transaction on it would never begin and
+	 * each of its statements would commit on its own.
+	 * <p>
+	 * This rolls back whatever is still open, as closing the connection would, and while the setting is false begins an
+	 * empty {@code DEFERRED} transaction, as Xerial keeps one open whenever it is. Restoring autocommit commits that
+	 * transaction. On a connection acquired with autocommit disabled, cleanup sets it to false again instead, so a pool that
+	 * tracks the setting restores its own. See {@link SqliteTransactionReset}.
+	 */
+	void resetSqliteTransactionState() {
+		getConnectionLock().lock();
+
+		try {
+			Connection connection = this.connection;
+			if (connection == null) return;
+			try {
+				SqliteTransactionReset.reset(connection);
+			} catch (SQLException e) {
+				throw databaseException("Unable to reset the SQLite connection's transaction state", e);
+			}
+		} finally {
+			getConnectionLock().unlock();
+		}
 	}
 
 	void detachSqliteRollbackMonitor() throws SQLException {
@@ -879,11 +1116,26 @@ public final class Transaction {
 			phase = MetricsCollector.PhysicalTransactionBeginFailurePhase.READ_INITIAL_AUTOCOMMIT;
 			try {
 				this.initialAutoCommit = this.connection.getAutoCommit();
-				this.physicalRollbackPermitted = !this.initialAutoCommit;
 			} catch (SQLException e) {
 				DatabaseException wrapped = databaseException("Unable to determine database connection autocommit setting", e);
 				throw wrapped;
 			}
+
+			if (!this.initialAutoCommit && this.sqliteRollbackMonitor != null) {
+				phase = MetricsCollector.PhysicalTransactionBeginFailurePhase.CHECK_SQLITE_TRANSACTION;
+				checkSqliteTransactionAtBegin();
+			} else if (this.sqliteRollbackMonitor != null) {
+				// No transaction is open, so Xerial's record that a statement ran in one is left from a statement in autocommit
+				// mode, such as a pool's validation query. Under explicit_readonly it would refuse the read-only setting and the
+				// upgrade of a DEFERRED transaction at its first read-write statement.
+				try {
+					SqliteTransactionReset.clearStatementRecord(this.connection);
+				} catch (SQLException e) {
+					throw databaseException("Unable to clear the SQLite driver's statement record", e);
+				}
+			}
+
+			this.physicalRollbackPermitted = !this.initialAutoCommit;
 
 			// Track initial isolation
 			phase = MetricsCollector.PhysicalTransactionBeginFailurePhase.READ_INITIAL_ISOLATION;
@@ -943,6 +1195,13 @@ public final class Transaction {
 					}
 				}
 			}
+
+			// Under explicit_readonly, Xerial turns on SQLite's query_only at the transaction's first statement while the
+			// connection is read-only, whoever made it so, and leaves it on. Without explicit_readonly, Xerial reports a
+			// connection read-only only if it was opened so, and then query_only changes nothing.
+			if (this.sqliteRollbackMonitor != null
+					&& Boolean.TRUE.equals(desiredReadOnly != null ? desiredReadOnly : this.initialReadOnly))
+				this.sqliteQueryOnlyMayBeSet = true;
 
 			this.physicalTransactionBeginState = PhysicalTransactionBeginState.READY;
 			getMetricsCollectorDispatcher().didBeginPhysicalTransaction(this, getTransactionIsolation(), getDatabaseType());
@@ -1040,8 +1299,22 @@ public final class Transaction {
 				return;
 
 			Boolean initialReadOnly = getInitialReadOnly().orElse(null);
+			boolean restore = getReadOnlyWasChanged() && initialReadOnly != null;
 
-			if (getReadOnlyWasChanged() && initialReadOnly != null) {
+			// The completion turns off SQLite's query_only first, but returns early when SQLite already ended the
+			// transaction, and a failure there is only logged. Xerial refuses the read-only setting while it is on.
+			if (this.sqliteQueryOnlyMayBeSet) {
+				try {
+					SqliteTransactionReset.clearQueryOnly(this.connection);
+					this.sqliteQueryOnlyMayBeSet = false;
+				} catch (SQLException e) {
+					if (restore) this.readOnlyWasChanged.set(false);
+					throw databaseException(restore ? "Unable to restore original read-only setting"
+							: "Unable to turn off SQLite's query_only setting", e);
+				}
+			}
+
+			if (restore) {
 				try {
 					this.connection.setReadOnly(initialReadOnly);
 				} catch (SQLException e) {
@@ -1296,9 +1569,11 @@ public final class Transaction {
 		} catch (Throwable rollbackException) {
 			markRollbackOnlyForCleanupFailure();
 			DatabaseException wrapped = databaseException("Unable to roll back to savepoint", rollbackException);
+			DatabaseException ended = rollbackConnectionAcquired && rollbackException instanceof SQLException failure
+					? sqliteTransactionEndedBeforeRollback(wrapped, failure) : null;
 			if (rollbackConnectionAcquired) recordSuspectFailure(wrapped);
 			if (primary != rollbackException)
-				Database.appendCleanupFailure(primary, wrapped);
+				Database.appendCleanupFailure(primary, ended == null ? wrapped : ended);
 		} finally {
 			if (rollbackConnectionLockAcquired)
 				getConnectionLock().unlock();

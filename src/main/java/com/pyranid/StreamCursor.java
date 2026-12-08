@@ -71,6 +71,7 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 	private Throwable callbackThrowable;
 	@Nullable
 	private Throwable iterationThrowable;
+	private boolean iterationRefused;
 	@Nullable
 	private Throwable cleanupFailure;
 	@NonNull
@@ -166,8 +167,23 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 
 	@Override
 	public boolean hasNext() {
-		if (this.cursorClosed)
-			return false;
+		// Only the end of the result ends a stream. Answering false after a failed step or an early close would look the
+		// same, so a caller that caught the failure or closed the stream and kept iterating would see a short result. The
+		// failed step reported its own failure; continuing after it is misuse, like iterating a closed stream, so the next
+		// call refuses with a distinct exception. Later calls answer false so that a loop catching every exception still
+		// ends, and refuseNormalReturnAfterRefusedIteration() makes the callback fail if it then returns normally.
+		if (this.iterationRefused) return false;
+
+		if (this.iterationThrowable != null) {
+			this.iterationRefused = true;
+			throw new IllegalStateException("Stream iteration failed and cannot continue", this.iterationThrowable);
+		}
+
+		if (this.cursorClosed) {
+			if (this.exhausted) return false;
+			this.iterationRefused = true;
+			throw new IllegalStateException("Stream is closed");
+		}
 
 		if (!this.hasNextEvaluated) {
 			try {
@@ -197,6 +213,15 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 				this.iterationThrowable = e;
 				close();
 				throw e;
+			} catch (Exception e) {
+				// A driver can throw a checked exception that its declarations do not allow; it ends the stream like any other.
+				DatabaseException wrapped = this.lease.statementFailure(e);
+				this.exception = wrapped;
+				this.thrown = wrapped;
+				this.lease.recordFailure(wrapped);
+				this.iterationThrowable = wrapped;
+				close();
+				throw wrapped;
 			} catch (Error e) {
 				this.exception = this.lease.statementFailure(e);
 				this.thrown = e;
@@ -251,6 +276,16 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			this.iterationThrowable = e;
 			close();
 			throw e;
+		} catch (Exception e) {
+			// A RowMapper or ResultSetMapper written in Kotlin, or one that throws sneakily, can throw a checked exception
+			// that the interface does not declare. Unhandled, it would leave the stream open on the next row.
+			DatabaseException wrapped = this.lease.rowMappingFailure(e);
+			this.exception = wrapped;
+			this.thrown = wrapped;
+			this.lease.recordFailure(wrapped);
+			this.iterationThrowable = wrapped;
+			close();
+			throw wrapped;
 		} catch (Error e) {
 			this.exception = this.lease.rowMappingFailure(e);
 			this.thrown = e;
@@ -259,6 +294,16 @@ final class StreamCursor<T> implements java.util.Iterator<T>, AutoCloseable {
 			close();
 			throw e;
 		}
+	}
+
+	// A callback that met the refusal from hasNext() or next() and then returned normally processed only part of the
+	// result, so it fails here rather than letting its transaction commit.
+	void refuseNormalReturnAfterRefusedIteration() {
+		if (!this.iterationRefused) return;
+		if (this.iterationThrowable != null)
+			throw new IllegalStateException("Stream callback returned normally after iterating past a failed step",
+					this.iterationThrowable);
+		throw new IllegalStateException("Stream callback returned normally after iterating a closed stream");
 	}
 
 	void callbackFailed(@NonNull Throwable throwable) {

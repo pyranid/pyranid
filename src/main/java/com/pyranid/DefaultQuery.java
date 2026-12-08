@@ -107,10 +107,10 @@ final class DefaultQuery implements Query {
 
 	@NonNull
 	@Override
-	public Query bindAll(@NonNull Map<@NonNull String, @Nullable Object> parameters) {
+	public Query bindAll(@NonNull Map<@NonNull String, ? extends @Nullable Object> parameters) {
 		requireNonNull(parameters);
 
-		for (Map.Entry<@NonNull String, @Nullable Object> entry : parameters.entrySet())
+		for (Map.Entry<@NonNull String, ? extends @Nullable Object> entry : parameters.entrySet())
 			bind(entry.getKey(), entry.getValue());
 
 		return this;
@@ -201,7 +201,7 @@ final class DefaultQuery implements Query {
 	@Nullable
 	@Override
 	public <T, R> R fetchStream(@NonNull Class<T> resultType,
-															@NonNull Function<Stream<@Nullable T>, R> streamFunction) {
+															@NonNull Function<? super Stream<@Nullable T>, ? extends R> streamFunction) {
 		validateBatchChunkSizeNotSet();
 		requireNonNull(resultType);
 		requireNonNull(streamFunction);
@@ -263,7 +263,7 @@ final class DefaultQuery implements Query {
 
 	@NonNull
 	@Override
-	public List<Long> executeBatch(@NonNull List<@NonNull Map<@NonNull String, @Nullable Object>> parameterGroups) {
+	public List<Long> executeBatch(@NonNull List<? extends @NonNull Map<@NonNull String, ? extends @Nullable Object>> parameterGroups) {
 		requireNonNull(parameterGroups);
 		if (parameterGroups.isEmpty())
 			return List.of();
@@ -274,14 +274,14 @@ final class DefaultQuery implements Query {
 		String expandedSql = null;
 		List<String> commonParameterNames = null;
 
-		for (Map<@NonNull String, @Nullable Object> parameterGroup : parameterGroups) {
+		for (Map<@NonNull String, ? extends @Nullable Object> parameterGroup : parameterGroups) {
 			requireNonNull(parameterGroup);
 
 			for (String parameterName : parameterGroup.keySet())
 				if (!this.parsedSql.distinctParameterNames.contains(parameterName))
 					throw new IllegalArgumentException(format("Unknown named parameter '%s' for SQL: %s", parameterName, this.originalSql));
 
-			Map<String, Object> mergedBindings;
+			Map<String, ?> mergedBindings;
 			if (this.bindings.isEmpty()) {
 				mergedBindings = parameterGroup;
 			} else if (parameterGroup.isEmpty()) {
@@ -323,12 +323,13 @@ final class DefaultQuery implements Query {
 	}
 
 	@Override
-	public void executeBatchIncrementally(@NonNull Iterable<? extends @NonNull Map<@NonNull String, ? extends @Nullable Object>> parameterGroups,
+	public <M extends @NonNull Map<@NonNull String, ? extends @Nullable Object>> void executeBatchIncrementally(
+			@NonNull Iterable<? extends @NonNull M> parameterGroups,
 			@NonNull Consumer<? super @NonNull List<@NonNull Long>> onChunk) {
 		requireNonNull(parameterGroups);
 		requireNonNull(onChunk);
 		int chunkSize = this.batchChunkSize == null ? DEFAULT_INCREMENTAL_BATCH_CHUNK_SIZE : this.batchChunkSize;
-		Iterator<? extends Map<String, ?>> iterator = parameterGroups.iterator();
+		Iterator<? extends M> iterator = parameterGroups.iterator();
 		while (iterator.hasNext()) {
 			List<Map<String, Object>> chunk = new ArrayList<>();
 			do {
@@ -359,7 +360,7 @@ final class DefaultQuery implements Query {
 
 	@Override
 	@NonNull
-	public <T> Optional<@NonNull T> fetchObject(@NonNull RowMapper<T> mapper) {
+	public <T> Optional<@NonNull T> fetchObject(@NonNull RowMapper<? extends T> mapper) {
 		validateBatchChunkSizeNotSet();
 		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
 			PreparedQuery query = prepare(this.bindings);
@@ -371,7 +372,7 @@ final class DefaultQuery implements Query {
 
 	@Override
 	@NonNull
-	public <T> List<@Nullable T> fetchList(@NonNull RowMapper<T> mapper) {
+	public <T> List<@Nullable T> fetchList(@NonNull RowMapper<? extends T> mapper) {
 		validateBatchChunkSizeNotSet();
 		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
 			PreparedQuery query = prepare(this.bindings);
@@ -383,8 +384,8 @@ final class DefaultQuery implements Query {
 
 	@Override
 	@Nullable
-	public <T, R> R fetchStream(@NonNull RowMapper<T> mapper,
-			@NonNull Function<@NonNull Stream<@Nullable T>, ? extends @Nullable R> streamFunction) {
+	public <T, R> R fetchStream(@NonNull RowMapper<? extends T> mapper,
+			@NonNull Function<? super @NonNull Stream<@Nullable T>, ? extends @Nullable R> streamFunction) {
 		validateBatchChunkSizeNotSet();
 		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
 			PreparedQuery query = prepare(this.bindings);
@@ -396,7 +397,7 @@ final class DefaultQuery implements Query {
 
 	@Override
 	@NonNull
-	public <T> Optional<@NonNull T> executeForObject(@NonNull RowMapper<T> mapper) {
+	public <T> Optional<@NonNull T> executeForObject(@NonNull RowMapper<? extends T> mapper) {
 		validateBatchChunkSizeNotSet();
 		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
 			PreparedQuery query = prepare(this.bindings);
@@ -408,7 +409,7 @@ final class DefaultQuery implements Query {
 
 	@Override
 	@NonNull
-	public <T> List<@Nullable T> executeForList(@NonNull RowMapper<T> mapper) {
+	public <T> List<@Nullable T> executeForList(@NonNull RowMapper<? extends T> mapper) {
 		validateBatchChunkSizeNotSet();
 		try (RowProjection<T> projection = new RowProjection<>(mapper)) {
 			PreparedQuery query = prepare(this.bindings);
@@ -447,13 +448,13 @@ final class DefaultQuery implements Query {
 	}
 
 	@NonNull
-	private PreparedQuery prepare(@NonNull Map<String, Object> bindings) {
+	private PreparedQuery prepare(@NonNull Map<String, ?> bindings) {
 		Object statementId = this.id == null ? this.database.generateId() : this.id;
 		return prepare(bindings, statementId);
 	}
 
 	@NonNull
-	private PreparedQuery prepare(@NonNull Map<String, Object> bindings,
+	private PreparedQuery prepare(@NonNull Map<String, ?> bindings,
 																@NonNull Object statementId) {
 		requireNonNull(bindings);
 		requireNonNull(statementId);

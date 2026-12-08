@@ -225,8 +225,7 @@ class PostgreSqlGuardedJdbcIT {
 				}
 				assertEquals("57014", cancelled.get().getSQLState(), scenario);
 				Throwable late = RepeatingCancel.failureOnAnotherThread(() -> { retained.get().cancel(); return null; });
-				assertEquals("Pyranid-managed JDBC handle is no longer valid outside its callback",
-						assertInstanceOf(IllegalStateException.class, late, scenario).getMessage(), scenario);
+				assertEquals("Statement is closed", assertInstanceOf(SQLException.class, late, scenario).getMessage(), scenario);
 				Throwable lateRead = RepeatingCancel.failureOnAnotherThread(retained.get()::getQueryTimeout);
 				assertEquals("Pyranid-managed JDBC handle is no longer valid outside its callback",
 						assertInstanceOf(IllegalStateException.class, lateRead, scenario).getMessage(), scenario);

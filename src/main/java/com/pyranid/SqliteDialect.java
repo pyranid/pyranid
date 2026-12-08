@@ -106,8 +106,19 @@ final class SqliteDialect extends UuidStringDialect {
 	@Nullable
 	static String configuredDateStringFormat(@NonNull ResultSet resultSet) throws SQLException {
 		requireNonNull(resultSet);
+		Statement statement;
 		try {
-			Statement statement = resultSet.getStatement();
+			statement = resultSet.getStatement();
+		} catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError unavailable) {
+			if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteConnectionFailure(unavailable);
+			return null;
+		}
+		return configuredDateStringFormat(statement);
+	}
+
+	@Nullable
+	static String configuredDateStringFormat(@Nullable Statement statement) throws SQLException {
+		try {
 			if (statement == null) return null;
 			Connection connection = statement.getConnection();
 			if (connection == null) return null;
@@ -132,6 +143,17 @@ final class SqliteDialect extends UuidStringDialect {
 			if (JdbcFallbacks.isTerminal(unavailable)) throw sqliteConnectionFailure(unavailable);
 			return null;
 		}
+	}
+
+	/**
+	 * Whether {@code text} is exactly what {@link #bindTemporalParameter} writes, in a form that Xerial cannot write
+	 * with {@code dateStringFormat}. Such text means what its ISO-8601 form says. Xerial's lenient prefix parse would
+	 * misread it, for example by taking nine fractional digits as milliseconds.
+	 */
+	static boolean isUnambiguousWrittenTimestampText(@NonNull String text, @NonNull String dateStringFormat) {
+		requireNonNull(text);
+		requireNonNull(dateStringFormat);
+		return SqliteTimestampText.isBoundText(text) && !SqliteTimestampText.mayBeWrittenUnder(dateStringFormat);
 	}
 
 	record NativeConnection(Class<?> type, Object connection) {}

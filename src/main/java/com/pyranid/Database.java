@@ -244,7 +244,7 @@ public final class Database {
 	 * @throws DatabaseException if pre-commit validation detects an aborted transaction or cannot establish usability
 	 */
 	@NonNull
-	public <T> Optional<T> transaction(@NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+	public <T> Optional<T> transaction(@NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		requireNonNull(transactionalOperation);
 		return transaction(TransactionOptions.DEFAULT, transactionalOperation);
 	}
@@ -278,14 +278,16 @@ public final class Database {
 	 */
 	@NonNull
 	public <T> Optional<T> transaction(@NonNull TransactionOptions transactionOptions,
-																		 @NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+																		 @NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		return this.transactions.run(transactionOptions, transactionalOperation);
 	}
 
 	/**
 	 * Performs one independent transaction attempt and returns its database outcome and invocation failure.
-	 * Uses the default options and performs no automatic retry. A normal rollback-only callback has no failure;
-	 * a committed transaction can retain a cleanup or hook failure.
+	 * Uses the default options and performs no automatic retry. A normal rollback-only callback has no failure unless
+	 * completion reports one: a physical begin failure the callback caught, a refusal after uncertain internal
+	 * parameter-metadata protection, a failed rollback, connection cleanup or post-transaction hook, or an uncertain SQLite
+	 * outcome. A committed transaction can likewise retain a cleanup or hook failure.
 	 * <p>
 	 * On PostgreSQL and DuckDB, pre-commit validation can refuse commit after a normal callback return if the
 	 * transaction is aborted or a required check cannot establish usability. The refusal is retained in the outcome's
@@ -346,7 +348,7 @@ public final class Database {
 	 * @since 4.9.0
 	 */
 	@NonNull
-	public <T> TransactionOutcome<T> transactionWithOutcome(@NonNull ReturningTransactionalOperation<T> operation) {
+	public <T> TransactionOutcome<T> transactionWithOutcome(@NonNull ReturningTransactionalOperation<? extends T> operation) {
 		return transactionWithOutcome(TransactionOptions.DEFAULT, operation);
 	}
 
@@ -384,7 +386,7 @@ public final class Database {
 	 */
 	@NonNull
 	public <T> TransactionOutcome<T> transactionWithOutcome(@NonNull TransactionOptions options,
-			@NonNull ReturningTransactionalOperation<T> operation) {
+			@NonNull ReturningTransactionalOperation<? extends T> operation) {
 		return this.transactions.runWithOutcome(options, operation);
 	}
 
@@ -404,7 +406,10 @@ public final class Database {
 	 * {@code 40001}, the dialect classifies it as a serialization failure, its cause/next/suppressed evidence is consistent
 	 * and readable, and the follow-up rollback succeeds. Transport or causal I/O failures, missing or different subordinate
 	 * SQLStates, and vendor-only diagnostics such as Oracle {@code 8177} or SQL Server {@code 3960} do not establish that
-	 * proof. The tested DuckDB driver supplies no SQLState for commit conflicts, so those outcomes remain
+	 * proof. On SQLite, a commit failure is also eligible when SQLite shows that the {@code COMMIT} applied nothing and that
+	 * nothing committed before it: the failure is Xerial's own exception, the transaction is still open, and Pyranid's
+	 * commit listener saw no commit or rollback and could not have missed one, as the transaction guide describes; the
+	 * follow-up rollback must succeed. The tested DuckDB driver supplies no SQLState for commit conflicts, so those outcomes remain
 	 * {@link TransactionResult#IN_DOUBT} and are not retried. Other uncertain commit outcomes, failed rollback after
 	 * application work could execute, and failures after successful commit are never replayed.
 	 * <p>
@@ -459,7 +464,10 @@ public final class Database {
 	 * {@code 40001}, the dialect classifies it as a serialization failure, its cause/next/suppressed evidence is consistent
 	 * and readable, and the follow-up rollback succeeds. Transport or causal I/O failures, missing or different subordinate
 	 * SQLStates, and vendor-only diagnostics such as Oracle {@code 8177} or SQL Server {@code 3960} do not establish that
-	 * proof. The tested DuckDB driver supplies no SQLState for commit conflicts, so those outcomes remain
+	 * proof. On SQLite, a commit failure is also eligible when SQLite shows that the {@code COMMIT} applied nothing and that
+	 * nothing committed before it: the failure is Xerial's own exception, the transaction is still open, and Pyranid's
+	 * commit listener saw no commit or rollback and could not have missed one, as the transaction guide describes; the
+	 * follow-up rollback must succeed. The tested DuckDB driver supplies no SQLState for commit conflicts, so those outcomes remain
 	 * {@link TransactionResult#IN_DOUBT} and are not retried. Other uncertain commit outcomes, failed rollback after
 	 * application work could execute, and failures after successful commit are never replayed.
 	 * <p>
@@ -517,7 +525,10 @@ public final class Database {
 	 * {@code 40001}, the dialect classifies it as a serialization failure, its cause/next/suppressed evidence is consistent
 	 * and readable, and the follow-up rollback succeeds. Transport or causal I/O failures, missing or different subordinate
 	 * SQLStates, and vendor-only diagnostics such as Oracle {@code 8177} or SQL Server {@code 3960} do not establish that
-	 * proof. The tested DuckDB driver supplies no SQLState for commit conflicts, so those outcomes remain
+	 * proof. On SQLite, a commit failure is also eligible when SQLite shows that the {@code COMMIT} applied nothing and that
+	 * nothing committed before it: the failure is Xerial's own exception, the transaction is still open, and Pyranid's
+	 * commit listener saw no commit or rollback and could not have missed one, as the transaction guide describes; the
+	 * follow-up rollback must succeed. The tested DuckDB driver supplies no SQLState for commit conflicts, so those outcomes remain
 	 * {@link TransactionResult#IN_DOUBT} and are not retried. Other uncertain commit outcomes, failed rollback after
 	 * application work could execute, and failures after successful commit are never replayed.
 	 * <p>
@@ -547,7 +558,7 @@ public final class Database {
 	 */
 	@NonNull
 	public <T> TransactionRetryResult<T> transactionWithRetry(@NonNull RetryPolicy retryPolicy,
-																													 @NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+																													 @NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		requireNonNull(retryPolicy);
 		requireNonNull(transactionalOperation);
 
@@ -571,7 +582,10 @@ public final class Database {
 	 * {@code 40001}, the dialect classifies it as a serialization failure, its cause/next/suppressed evidence is consistent
 	 * and readable, and the follow-up rollback succeeds. Transport or causal I/O failures, missing or different subordinate
 	 * SQLStates, and vendor-only diagnostics such as Oracle {@code 8177} or SQL Server {@code 3960} do not establish that
-	 * proof. The tested DuckDB driver supplies no SQLState for commit conflicts, so those outcomes remain
+	 * proof. On SQLite, a commit failure is also eligible when SQLite shows that the {@code COMMIT} applied nothing and that
+	 * nothing committed before it: the failure is Xerial's own exception, the transaction is still open, and Pyranid's
+	 * commit listener saw no commit or rollback and could not have missed one, as the transaction guide describes; the
+	 * follow-up rollback must succeed. The tested DuckDB driver supplies no SQLState for commit conflicts, so those outcomes remain
 	 * {@link TransactionResult#IN_DOUBT} and are not retried. Other uncertain commit outcomes, failed rollback after
 	 * application work could execute, and failures after successful commit are never replayed.
 	 * <p>
@@ -604,7 +618,7 @@ public final class Database {
 	@NonNull
 	public <T> TransactionRetryResult<T> transactionWithRetry(@NonNull RetryPolicy retryPolicy,
 																													 @NonNull TransactionOptions transactionOptions,
-																													 @NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+																													 @NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		requireNonNull(retryPolicy);
 		requireNonNull(transactionOptions);
 		requireNonNull(transactionalOperation);
@@ -612,7 +626,7 @@ public final class Database {
 		if (currentTransaction().isPresent())
 			throw new IllegalStateException("transactionWithRetry must not be called within an existing transaction");
 
-		var attempts = RetryExecutor.DEFAULT.execute(retryPolicy, () -> this.transactions.runAttempt(transactionOptions, transactionalOperation));
+		var attempts = RetryExecutor.DEFAULT.execute(retryPolicy, () -> this.transactions.<T>runAttempt(transactionOptions, transactionalOperation));
 		return new TransactionRetryResult<>(attempts.value().attemptedValue(), attempts.value().completion(), attempts.priorFailures());
 	}
 
@@ -920,7 +934,7 @@ public final class Database {
 	 */
 	@NonNull
 	public <T> Optional<T> participate(@NonNull Transaction transaction,
-																		 @NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+																		 @NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		return this.transactions.participate(transaction, transactionalOperation);
 	}
 
@@ -1039,8 +1053,12 @@ public final class Database {
 		requireNonNull(additional);
 		if (existing == null)
 			return additional;
-		if (existing != additional)
-			existing.addSuppressed(additional);
+		// Several cleanup steps can report one shared failure, such as a refusal the transaction reuses. Record it once.
+		if (existing == additional) return existing;
+		// Compare by identity: an application exception's equals can treat distinct failures as one, or throw.
+		for (Throwable suppressed : existing.getSuppressed())
+			if (suppressed == additional) return existing;
+		existing.addSuppressed(additional);
 		return existing;
 	}
 
@@ -1171,8 +1189,8 @@ public final class Database {
 	 * Use the handle and the JDBC objects obtained from it only on the thread that runs the callback. Calls from other
 	 * threads throw {@link IllegalStateException}, with one exception: another thread, such as a watchdog, may call
 	 * {@link java.sql.Statement#cancel()} on a statement created from this handle until the callback calls that
-	 * statement's {@code close()} or returns. After that {@code close()}, {@code cancel()} throws
-	 * {@link java.sql.SQLException}; after the callback returns, it throws {@link IllegalStateException}. A statement the
+	 * statement's {@code close()} or returns. After either event, {@code cancel()} throws
+	 * {@link java.sql.SQLException} with the message "Statement is closed" and no SQLState. A statement the
 	 * driver closes by itself, for example one marked {@link java.sql.Statement#closeOnCompletion()} whose result set the
 	 * callback closed, stays cancellable until then, and such a cancel still reaches the driver, which may have reused the
 	 * statement for other work. Call {@code close()} on it first. While a cancel is in progress, the callback's
@@ -1201,21 +1219,20 @@ public final class Database {
 	 * @since 4.2.0
 	 */
 	@NonNull
-	public <T> Optional<T> useRawConnection(@NonNull RawConnectionOperation<Connection, T> rawConnectionOperation) {
+	public <T> Optional<T> useRawConnection(@NonNull RawConnectionOperation<Connection, ? extends T> rawConnectionOperation) {
 		requireNonNull(rawConnectionOperation);
 
 		return useGuardedConnection(rawConnectionOperation, true);
 	}
 
-	private <T> Optional<T> useGuardedConnection(RawConnectionOperation<Connection, T> operation, boolean participate) {
+	private <T> Optional<T> useGuardedConnection(RawConnectionOperation<Connection, ? extends T> operation, boolean participate) {
 		return performRawConnectionOperation(connection -> {
 			Transaction sqliteTransaction = participate
 					? currentTransaction().filter(owner -> owner.getDatabaseType() == DatabaseType.SQLITE).orElse(null) : null;
 			PyranidRawConnection rawConnection = new PyranidRawConnection(connection, sqliteTransaction, null, true);
 
 			try {
-				Optional<T> result = operation.perform(rawConnection);
-				return result == null ? Optional.empty() : result;
+				return TransactionCoordinator.callbackResult(operation.perform(rawConnection));
 			} finally {
 				rawConnection.release();
 			}
@@ -1238,7 +1255,12 @@ public final class Database {
 	 * Leave {@link Connection#close()}, {@link Connection#commit()}, {@link Connection#rollback()},
 	 * {@link Connection#setAutoCommit(boolean)} and connection-wide settings under Pyranid's control. With SQLite, propagate a
 	 * failure that may have ended the transaction immediately. A later write through the unguarded handle can
-	 * autocommit inside the callback, leaving the outcome {@link TransactionResult#IN_DOUBT}.
+	 * autocommit inside the callback, leaving the outcome {@link TransactionResult#IN_DOUBT}. A commit through the handle,
+	 * by these methods or by SQL text such as {@code COMMIT}, ends the managed SQLite transaction. Pyranid's listener sees
+	 * it, so Pyranid refuses further managed work and its own commit, and reports {@link TransactionResult#IN_DOUBT}.
+	 * Without that listener, for example behind a wrapper that does not unwrap to Xerial's connection, Pyranid cannot see
+	 * such a commit, so a SQLite transaction whose callback received this handle reports {@link TransactionResult#IN_DOUBT}
+	 * even after a successful rollback. A refused unwrap hands out no handle and does not count.
 	 * <p>
 	 * The connection and every object obtained from it are valid only for the duration of the callback. Statements, result
 	 * sets, appenders, readers, and other derived resources must be closed before this method returns. Retaining or using any
@@ -1264,7 +1286,7 @@ public final class Database {
 	 */
 	@NonNull
 	public <C extends Connection, T> Optional<T> useRawConnection(@NonNull Class<C> connectionType,
-																											@NonNull RawConnectionOperation<? super C, T> rawConnectionOperation) {
+																											@NonNull RawConnectionOperation<? super C, ? extends T> rawConnectionOperation) {
 		requireNonNull(connectionType);
 		requireNonNull(rawConnectionOperation);
 
@@ -1274,17 +1296,17 @@ public final class Database {
 			throw new IllegalArgumentException("The requested driver type must extend java.sql.Connection");
 
 		return performRawConnectionOperation(connection -> {
+			C rawConnection = connectionType.isInstance(connection)
+					? connectionType.cast(connection)
+					: connection.unwrap(connectionType);
+			if (rawConnection == null)
+				throw new SQLException(format("Connection.unwrap(%s) returned null", connectionType.getName()));
+
+			// A refused unwrap hands out nothing, so only a handle the callback receives counts as unguarded JDBC.
 			Transaction owner = currentTransaction().filter(transaction -> transaction.getDatabaseType() == DatabaseType.SQLITE).orElse(null);
 			if (owner != null) owner.beginUnguardedJdbc();
 			try {
-				C rawConnection = connectionType.isInstance(connection)
-						? connectionType.cast(connection)
-						: connection.unwrap(connectionType);
-				if (rawConnection == null)
-					throw new SQLException(format("Connection.unwrap(%s) returned null", connectionType.getName()));
-
-				Optional<T> result = rawConnectionOperation.perform(rawConnection);
-				return result == null ? Optional.empty() : result;
+				return TransactionCoordinator.callbackResult(rawConnectionOperation.perform(rawConnection));
 			} finally {
 				if (owner != null) owner.finishedUnguardedJdbc();
 			}
@@ -1419,7 +1441,7 @@ public final class Database {
 					"Database type %s does not support notification sends", getDatabaseType()));
 
 		Statement statement = Statement.of(generateId(), notificationSupport.sendStatementSql());
-		StatementContext<Void> statementContext = StatementContext.with(statement, this)
+		StatementContext<Void> statementContext = StatementContext.<Void>with(statement, this)
 				.parameters(channel, payload)
 				.build();
 

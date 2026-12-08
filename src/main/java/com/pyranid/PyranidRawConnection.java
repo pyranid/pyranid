@@ -228,7 +228,6 @@ final class PyranidRawConnection implements Connection {
 			ReentrantLock lock = requireNonNull(PyranidRawConnection.this.cancelLock);
 			lock.lock();
 			try {
-				if (PyranidRawConnection.this.released) throw expired();
 				Statement target = this.statement;
 				if (target == null) throw new SQLException(STATEMENT_CLOSED);
 				target.cancel();
@@ -638,8 +637,19 @@ final class PyranidRawConnection implements Connection {
 			// Closing can finalize a partially stepped statement. Always allow cleanup, and remember its failure.
 			if (sqlite != null && (sqliteExecution || "close".equals(method.getName())))
 				sqlite.recordSqliteJdbcFailure(e.getCause());
+			// SQLite runs every statement in the text given to these calls, so a commit that a throwing commit listener hid from
+			// Pyranid's can be followed by a new BEGIN before any check. A SQLException can be SQLite's own report on the text, so
+			// only another failure counts.
+			if (sqliteExecution && runsSqlText(method, args) && !(e.getCause() instanceof SQLException))
+				sqlite.recordSqliteDriverCallbackFailure();
 			throw e.getCause();
 		}
+	}
+
+	/** Whether the call is a {@code Statement.executeUpdate} or {@code executeLargeUpdate} of SQL text. */
+	private static boolean runsSqlText(@NonNull Method method, Object[] args) {
+		return ("executeUpdate".equals(method.getName()) || "executeLargeUpdate".equals(method.getName()))
+				&& args != null && args.length > 0 && args[0] instanceof String;
 	}
 
 	@Override

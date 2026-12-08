@@ -58,11 +58,11 @@ public final class TransactionOptions {
 	@Nullable
 	private final Boolean readOnly;
 	@Nullable
-	private final Consumer<@NonNull TransactionCompletion> completionObserver;
+	private final Consumer<? super @NonNull TransactionCompletion> completionObserver;
 
 	private TransactionOptions(@NonNull TransactionIsolation isolation,
 														 @Nullable Boolean readOnly,
-			@Nullable Consumer<@NonNull TransactionCompletion> completionObserver) {
+			@Nullable Consumer<? super @NonNull TransactionCompletion> completionObserver) {
 		requireNonNull(isolation);
 
 		this.isolation = isolation;
@@ -129,7 +129,14 @@ public final class TransactionOptions {
 	 */
 	@NonNull
 	public Optional<Consumer<@NonNull TransactionCompletion>> getCompletionObserver() {
-		return Optional.ofNullable(this.completionObserver);
+		return Optional.ofNullable(narrow(this.completionObserver));
+	}
+
+	// A consumer of any supertype accepts every TransactionCompletion, so it is safely a consumer of TransactionCompletion.
+	@SuppressWarnings("unchecked")
+	@Nullable
+	private static Consumer<@NonNull TransactionCompletion> narrow(@Nullable Consumer<? super @NonNull TransactionCompletion> observer) {
+		return (Consumer<@NonNull TransactionCompletion>) observer;
 	}
 
 	@Override
@@ -173,7 +180,7 @@ public final class TransactionOptions {
 		@Nullable
 		private Boolean readOnly;
 		@Nullable
-		private Consumer<@NonNull TransactionCompletion> completionObserver;
+		private Consumer<? super @NonNull TransactionCompletion> completionObserver;
 
 		private Builder() {
 			this.isolation = TransactionIsolation.DEFAULT;
@@ -222,7 +229,7 @@ public final class TransactionOptions {
 		 * @since 4.8.0
 		 */
 		@NonNull
-		public Builder completionObserver(@Nullable Consumer<@NonNull TransactionCompletion> completionObserver) {
+		public Builder completionObserver(@Nullable Consumer<? super @NonNull TransactionCompletion> completionObserver) {
 			this.completionObserver = completionObserver;
 			return this;
 		}

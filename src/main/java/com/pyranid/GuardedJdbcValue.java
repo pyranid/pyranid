@@ -12,6 +12,7 @@ import org.jspecify.annotations.Nullable;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.sql.Array;
 import java.sql.Blob;
@@ -33,6 +34,7 @@ import java.sql.Statement;
 import java.sql.Struct;
 import java.sql.Types;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
@@ -44,9 +46,11 @@ import static java.util.Objects.requireNonNull;
 final class GuardedJdbcValue implements InvocationHandler {
 	private static final Class<?>[] JDBC_TYPES = { Connection.class, CallableStatement.class, PreparedStatement.class,
 			Statement.class, ResultSet.class, ResultSetMetaData.class, ParameterMetaData.class, DatabaseMetaData.class,
-			Array.class, Struct.class, Ref.class, NClob.class, Clob.class, Blob.class, SQLXML.class, RowId.class, java.sql.Wrapper.class };
+			Array.class, Struct.class, Ref.class, NClob.class, Clob.class, Blob.class, SQLXML.class, java.sql.Wrapper.class };
 	private final @Nullable PyranidRawConnection scope;
 	private final @Nullable Object mappedTarget;
+	// Also available after a callback releases its target.
+	private final Class<?> driverType;
 	private final Class<?> viewType;
 	private final boolean borrowed;
 	private final boolean typeMapsUnsupported;
@@ -62,6 +66,7 @@ final class GuardedJdbcValue implements InvocationHandler {
 		this.scope = scope;
 		this.cancellation = cancellation;
 		this.mappedTarget = scope == null ? target : null;
+		this.driverType = target.getClass();
 		if (scope != null) scope.retain(this, target);
 		this.viewType = viewType;
 		this.borrowed = borrowed;
@@ -101,7 +106,7 @@ final class GuardedJdbcValue implements InvocationHandler {
 
 	private static @Nullable Object wrap(@Nullable PyranidRawConnection scope, Class<?> declaredType, @Nullable Object value,
 			boolean borrowed, @Nullable Statement parent, boolean typeMapsUnsupported) {
-		if (value == null || declaredType.isPrimitive()) return value;
+		if (value == null || declaredType.isPrimitive() || isPlainValue(value)) return value;
 		Object result = wrapLeaf(scope, declaredType, value, borrowed, parent, typeMapsUnsupported);
 		if (result == value && JdbcValueContainers.isContainer(value))
 			return JdbcValueContainers.transform(value, element -> wrapLeaf(scope, Object.class, element, false, null, typeMapsUnsupported));
@@ -110,12 +115,19 @@ final class GuardedJdbcValue implements InvocationHandler {
 
 	private static Object wrapLeaf(@Nullable PyranidRawConnection scope, Class<?> declaredType, Object value,
 			boolean borrowed, @Nullable Statement parent, boolean typeMapsUnsupported) {
-		Class<?> view = jdbcType(declaredType, value);
+		ValueType type = VALUE_TYPES.get(value.getClass());
+		Class<?> view = type instanceof JdbcView jdbc ? jdbc.type() : null;
+		if (view != null && declaredType != Object.class && DECLARED_VIEWS.contains(declaredType))
+			view = declaredType;
 		if (view == null) {
-			if (VENDOR_CONNECTION_VALUE.get(value.getClass()))
+			if (type == Shape.CONNECTION_CARRIER)
 				throw new DatabaseException("A driver-specific JDBC value exposing its connection requires a typed raw connection");
 			return value;
 		}
+		// A RowId that also implements a guarded interface cannot be returned as a native value. Preserve
+		// the declared return type of getRowId(), and prefer RowId to Wrapper for generic row-ID reads.
+		if (declaredType == RowId.class || (declaredType == Object.class && view == java.sql.Wrapper.class && value instanceof RowId))
+			view = RowId.class;
 		GuardedJdbcValue existing = handler(value);
 		if (existing != null && existing.scope == scope && existing.viewType == view) return value;
 		if (view == Connection.class) return requireConnection(scope);
@@ -139,34 +151,76 @@ final class GuardedJdbcValue implements InvocationHandler {
 		return scope;
 	}
 
-	private static @Nullable Class<?> jdbcType(Class<?> declaredType, Object value) {
-		for (Class<?> type : JDBC_TYPES)
-			if (declaredType == type) return type;
-		for (Class<?> type : JDBC_TYPES)
-			if (type.isInstance(value)) return type;
-		return null;
-	}
+	private static final Set<Class<?>> DECLARED_VIEWS = Set.of(JDBC_TYPES);
 
-	// Some driver values, including Oracle OPAQUE, have no standard JDBC interface and publish their
-	// connection directly. A generic JDBC result cannot safely return such a value as a vendor object.
-	private static final ClassValue<Boolean> VENDOR_CONNECTION_VALUE = new ClassValue<>() {
-		@Override protected Boolean computeValue(Class<?> type) {
-			if (javax.sql.DataSource.class.isAssignableFrom(type) || javax.sql.PooledConnection.class.isAssignableFrom(type))
-				return true;
-			for (Method method : type.getMethods()) {
-				if (java.lang.reflect.Modifier.isStatic(method.getModifiers())) continue;
-				Class<?> result = method.getReturnType();
-				if (Connection.class.isAssignableFrom(result) || javax.sql.DataSource.class.isAssignableFrom(result)
-						|| javax.sql.PooledConnection.class.isAssignableFrom(result) || Statement.class.isAssignableFrom(result)
-						|| ResultSet.class.isAssignableFrom(result)) return true;
+	private interface ValueType {}
+	private enum Shape implements ValueType { PLAIN, CONTAINER, CONNECTION_CARRIER }
+	private record JdbcView(Class<?> type) implements ValueType {}
+
+	private static final ClassValue<ValueType> VALUE_TYPES = new ClassValue<>() {
+		@Override protected ValueType computeValue(Class<?> type) {
+			for (Class<?> view : JDBC_TYPES)
+				if (view.isAssignableFrom(type)) return new JdbcView(view);
+			if (type.isArray()) {
+				Class<?> component = type.getComponentType();
+				// An array class is final even when its elements can be subtypes (e.g. Object[][]).
+				if (component.isPrimitive() || (Modifier.isFinal(component.getModifiers()) && get(component) == Shape.PLAIN))
+					return Shape.PLAIN;
+				return Shape.CONTAINER;
 			}
-			return false;
+			if (exposesConnection(type)) return Shape.CONNECTION_CARRIER;
+			if (Map.class.isAssignableFrom(type) || Collection.class.isAssignableFrom(type)) return Shape.CONTAINER;
+			return Shape.PLAIN;
 		}
 	};
+
+	// Some driver values, including Oracle OPAQUE, have no standard JDBC interface and publish their connection directly.
+	private static boolean exposesConnection(Class<?> type) {
+		if (javax.sql.DataSource.class.isAssignableFrom(type) || javax.sql.PooledConnection.class.isAssignableFrom(type))
+			return true;
+		for (Method method : type.getMethods()) {
+			if (Modifier.isStatic(method.getModifiers())) continue;
+			Class<?> result = method.getReturnType();
+			if (Connection.class.isAssignableFrom(result) || javax.sql.DataSource.class.isAssignableFrom(result)
+					|| javax.sql.PooledConnection.class.isAssignableFrom(result) || Statement.class.isAssignableFrom(result)
+					|| ResultSet.class.isAssignableFrom(result)) return true;
+		}
+		return false;
+	}
+
+	static boolean isPlainClass(Class<?> type) {
+		return VALUE_TYPES.get(type) == Shape.PLAIN;
+	}
+
+	/** Flat containers of plain values need no identity tables. Nested graphs use the cycle-aware traversal. */
+	private static boolean isPlainValue(Object value) {
+		ValueType type = VALUE_TYPES.get(value.getClass());
+		if (type != Shape.CONTAINER) return type == Shape.PLAIN;
+		if (value instanceof Object[] array) {
+			for (Object item : array) if (!isPlainElement(item)) return false;
+		} else if (value instanceof Map<?, ?> map) {
+			for (Map.Entry<?, ?> entry : map.entrySet())
+				if (!isPlainElement(entry.getKey()) || !isPlainElement(entry.getValue())) return false;
+		} else {
+			for (Object item : (Collection<?>) value) if (!isPlainElement(item)) return false;
+		}
+		return true;
+	}
+
+	private static boolean isPlainElement(@Nullable Object value) {
+		return value == null || isPlainClass(value.getClass());
+	}
 
 	private static @Nullable GuardedJdbcValue handler(Object value) {
 		if (!Proxy.isProxyClass(value.getClass())) return null;
 		return Proxy.getInvocationHandler(value) instanceof GuardedJdbcValue guard ? guard : null;
+	}
+
+	/** Describes a mapping mismatch without exposing a driver object or depending on a callback still being active. */
+	static String describeValueType(Object value) {
+		GuardedJdbcValue guard = handler(value);
+		if (guard == null) return value.getClass().getTypeName();
+		return guard.viewType.getTypeName() + " (driver class " + guard.driverType.getTypeName() + ")";
 	}
 
 	/** Used only when the executing lease has verified the target driver's statement by identity. */
@@ -408,13 +462,31 @@ final class GuardedJdbcValue implements InvocationHandler {
 		return target;
 	}
 
+	private boolean isMappedLocator() {
+		return this.scope == null && (this.viewType == Array.class || this.viewType == Struct.class || this.viewType == Ref.class
+				|| this.viewType == RowId.class || this.viewType == Blob.class || this.viewType == Clob.class || this.viewType == NClob.class || this.viewType == SQLXML.class);
+	}
+
+	private boolean equalsView(Object proxy, @Nullable Object other) {
+		if (proxy == other) return true;
+		if (other == null || !isMappedLocator()) return false;
+		GuardedJdbcValue peer = handler(other);
+		// A driver class that compares its own instances need not recognize their JDBC views. Compare like views only.
+		if (peer == null || peer.scope != null || peer.viewType != this.viewType) return false;
+		Object target = target();
+		Object peerTarget = peer.target();
+		// Never hand a native locator to another implementation's equals(), including an application-supplied wrapper.
+		return target == peerTarget || (this.driverType == peer.driverType && !Proxy.isProxyClass(this.driverType)
+				&& target.equals(peerTarget));
+	}
+
 	@Override
 	public @Nullable Object invoke(Object proxy, Method method, Object @Nullable [] args) throws Throwable {
 		if (method.getDeclaringClass() == Object.class) {
 			return switch (method.getName()) {
-				case "equals" -> proxy == requireNonNull(args)[0];
-				case "hashCode" -> System.identityHashCode(proxy);
-				case "toString" -> "Pyranid-managed " + this.viewType.getSimpleName();
+				case "equals" -> equalsView(proxy, requireNonNull(args)[0]);
+				case "hashCode" -> isMappedLocator() ? target().hashCode() : System.identityHashCode(proxy);
+				case "toString" -> this.scope == null ? target().toString() : "Pyranid-managed " + this.viewType.getSimpleName();
 				default -> throw new UnsupportedOperationException(method.getName());
 			};
 		}

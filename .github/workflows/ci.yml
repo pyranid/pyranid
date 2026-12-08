@@ -83,7 +83,7 @@ jobs:
             experimental: false
           - name: SQLite
             profiles: integration
-            test: SqliteIntegrationIT,SqliteGuardedJdbcIT,SqliteLexicalIT,SqliteReadOnlyConfigurationIT,ScriptExecutionRecipesIT,MappingOptionsIT,SqliteRowIdClassificationIT,SqliteRollbackMonitorIT,SqliteListenerInterferenceIT,YearMonthZoneOffsetMappingIT,OptionalTargetValidationIT,SqliteTemporalOrderingIT,SqliteTimestampMigrationIT,PositionalParameterGuardIT,BooleanTextMappingIT,BeanFieldAnnotationIT,BeanPropertyNamingIT,MappingLocaleNormalizationIT,GenericIntervalIT
+            test: SqliteIntegrationIT,SqliteGuardedJdbcIT,SqliteLexicalIT,SqliteReadOnlyConfigurationIT,ScriptExecutionRecipesIT,MappingOptionsIT,SqliteRowIdClassificationIT,SqliteRollbackMonitorIT,SqliteListenerInterferenceIT,SqliteEarlyCommitIT,SqlitePooledConnectionIT,YearMonthZoneOffsetMappingIT,OptionalTargetValidationIT,SqliteTemporalOrderingIT,SqliteTimestampMigrationIT,PositionalParameterGuardIT,BooleanTextMappingIT,BeanFieldAnnotationIT,BeanPropertyNamingIT,MappingLocaleNormalizationIT,GenericIntervalIT
             experimental: false
           - name: DuckDB
             profiles: integration

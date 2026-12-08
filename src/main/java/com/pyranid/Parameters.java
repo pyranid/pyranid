@@ -24,12 +24,19 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.lang.reflect.Array;
 import java.lang.reflect.Type;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -744,20 +751,25 @@ public final class Parameters {
 	 * <strong>Note:</strong> this kind of parameter requires a corresponding {@link CustomParameterBinder}
 	 * to be registered, even when the wrapped value is {@code null}; implement {@link CustomParameterBinder#bindNull}
 	 * if you want typed nulls to bind successfully.
+	 * <p>
+	 * This method copies the list. Binders receive an unmodifiable {@code List<E>} with the same elements, nulls
+	 * included, in the same order, and later changes to {@code list} do not reach them. Because binders receive a copy,
+	 * {@code list} may hold a subtype of {@code E}: {@code listOf(Vehicle.class, cars)} accepts a {@code List<Car>}.
+	 * The copy is shallow.
 	 *
 	 * @param elementType the {@link Class} representing the type of elements contained in the list;
 	 *                    used to preserve generic type information
-	 * @param list        the list value to wrap; may be {@code null}
+	 * @param list        the list value to copy; may be {@code null}
 	 * @param <E>         the element type of the list
 	 * @return a {@link TypedParameter} representing a {@code List<E>} suitable for use with custom binders
 	 */
 	@NonNull
 	public static <E> TypedParameter listOf(@NonNull Class<E> elementType,
-																					@Nullable List<E> list) {
+																					@Nullable List<? extends @Nullable E> list) {
 		requireNonNull(elementType);
 
 		Type listOfE = new DefaultParameterizedType(List.class, new Type[]{elementType}, null);
-		return new DefaultTypedParameter(listOfE, list);
+		return new DefaultTypedParameter(listOfE, list == null ? null : Collections.unmodifiableList(new ArrayList<>(list)));
 	}
 
 	/**
@@ -772,20 +784,54 @@ public final class Parameters {
 	 * <strong>Note:</strong> this kind of parameter requires a corresponding {@link CustomParameterBinder}
 	 * to be registered, even when the wrapped value is {@code null}; implement {@link CustomParameterBinder#bindNull}
 	 * if you want typed nulls to bind successfully.
+	 * <p>
+	 * This method copies the set. Binders receive an unmodifiable {@code Set<E>} with the same elements, a null
+	 * included, in the set's iteration order, and later changes to {@code set} do not reach them. Because binders receive
+	 * a copy, {@code set} may hold a subtype of {@code E}. The copy is shallow and is a plain {@link Set}, not the
+	 * set's own type such as {@link java.util.SortedSet}. It reads {@code set} with {@link Set#toArray()}, so a
+	 * {@link java.util.Collections#synchronizedSet(Set) synchronized} set is copied under its lock, and then calls each
+	 * element's {@code hashCode} once, and {@code equals} where hashes collide.
+	 * <p>
+	 * The copy compares elements with {@code equals} and {@code hashCode}. A set holding two different objects that are
+	 * equal under {@code equals}, such as an identity-based set, is refused, because the copy would drop one of them.
+	 * Reading the same object twice drops nothing: a concurrent set can return an element twice when another thread
+	 * removes and re-adds it during the call. If that thread re-adds an equal but different object, the set is still
+	 * refused; bind a copy such as {@code new LinkedHashSet<>(set)} instead.
 	 *
 	 * @param elementType the {@link Class} representing the type of elements contained in the set;
 	 *                    used to preserve generic type information
-	 * @param set         the set value to wrap; may be {@code null}
+	 * @param set         the set value to copy; may be {@code null}
 	 * @param <E>         the element type of the set
 	 * @return a {@link TypedParameter} representing a {@code Set<E>} suitable for use with custom binders
+	 * @throws IllegalArgumentException if {@code set} holds two different objects that are equal under {@code equals}
 	 */
 	@NonNull
 	public static <E> TypedParameter setOf(@NonNull Class<E> elementType,
-																				 @Nullable Set<E> set) {
+																				 @Nullable Set<? extends @Nullable E> set) {
 		requireNonNull(elementType);
 
 		Type setOfE = new DefaultParameterizedType(Set.class, new Type[]{elementType}, null);
-		return new DefaultTypedParameter(setOfE, set);
+		if (set == null)
+			return new DefaultTypedParameter(setOfE, null);
+
+		// toArray() is atomic for a synchronized set, and its length, not size(), counts what was read.
+		Object[] elements = set.toArray();
+		Set<@Nullable Object> copy = new LinkedHashSet<>(copyCapacity(elements.length));
+		Set<@Nullable Object> objects = null; // The objects read so far, by identity, from the first repeat on
+		int dropped = 0;
+		for (Object element : elements) {
+			if (copy.add(element)) {
+				if (objects != null) objects.add(element);
+			} else {
+				if (objects == null) objects = identitySetOf(copy);
+				if (objects.add(element)) ++dropped; // An equal but different object; the same one again drops nothing
+			}
+		}
+		if (dropped > 0)
+			throw new IllegalArgumentException(format("Parameters.setOf copies its set with equals and hashCode, "
+					+ "which would drop %d of the %d elements it read: the set holds different objects that are equal under "
+					+ "equals, or another thread changed it during the call", dropped, elements.length));
+		return new DefaultTypedParameter(setOfE, Collections.unmodifiableSet(copy));
 	}
 
 	/**
@@ -801,22 +847,85 @@ public final class Parameters {
 	 * <strong>Note:</strong> this kind of parameter requires a corresponding {@link CustomParameterBinder}
 	 * to be registered, even when the wrapped value is {@code null}; implement {@link CustomParameterBinder#bindNull}
 	 * if you want typed nulls to bind successfully.
+	 * <p>
+	 * This method copies the map. Binders receive an unmodifiable {@code Map<K, V>} with the same entries, null keys
+	 * and values included, in the map's iteration order, and later changes to {@code map} do not reach them. Because
+	 * binders receive a copy, {@code map}'s keys and values may be subtypes of {@code K} and {@code V}. The copy is
+	 * shallow and is a plain {@link Map}, not the map's own type such as {@link java.util.SortedMap}. It reads each
+	 * key and value during {@code map.entrySet().forEach(...)}, so a
+	 * {@link java.util.Collections#synchronizedMap(Map) synchronized} map is copied under its lock and a map that reuses
+	 * one entry object is copied correctly. It then calls each key's {@code hashCode} once, and {@code equals} where
+	 * hashes collide.
+	 * <p>
+	 * The copy compares keys with {@code equals} and {@code hashCode}. A map holding two different keys that are equal
+	 * under {@code equals}, such as an {@link java.util.IdentityHashMap}, is refused, because the copy would drop one of
+	 * their entries. So is a map that returns the same key object twice with values that are not equal, since one value
+	 * would be dropped; only then does the copy call the values' {@code equals}. Reading the same entry twice drops nothing: a concurrent map can return an entry twice when
+	 * another thread removes and re-adds it during the call. If that thread re-adds an equal but different key or another
+	 * value, the map is still refused; bind a copy such as {@code new LinkedHashMap<>(map)} instead.
 	 *
 	 * @param keyType   the type of the map keys
 	 * @param valueType the type of the map values
-	 * @param map       the map value; may be {@code null}
+	 * @param map       the map value to copy; may be {@code null}
 	 * @param <K>       the key type
 	 * @param <V>       the value type
 	 * @return a {@link TypedParameter} representing {@code Map<K,V>}
+	 * @throws IllegalArgumentException if {@code map} holds two different keys that are equal under {@code equals}, or
+	 *                                  returns one key with two values that are not equal
 	 */
 	@NonNull
 	public static <K, V> TypedParameter mapOf(@NonNull Class<K> keyType,
 																						@NonNull Class<V> valueType,
-																						@Nullable Map<K, V> map) {
+																						@Nullable Map<? extends @Nullable K, ? extends @Nullable V> map) {
 		requireNonNull(keyType);
 		requireNonNull(valueType);
 
 		Type mapOfKV = new DefaultParameterizedType(Map.class, new Type[]{keyType, valueType}, null);
-		return new DefaultTypedParameter(mapOfKV, map);
+		if (map == null)
+			return new DefaultTypedParameter(mapOfKV, null);
+
+		// Read each key and value during the traversal: an entry is valid only while it is iterated, and some maps reuse
+		// one entry object. A synchronized map's entry set runs forEach under the map's lock. Hash only afterwards.
+		List<@Nullable Object> read = new ArrayList<>();
+		map.entrySet().forEach(entry -> {
+			read.add(entry.getKey());
+			read.add(entry.getValue());
+		});
+		int entries = read.size() / 2;
+		Map<@Nullable Object, @Nullable Object> copy = new LinkedHashMap<>(copyCapacity(entries));
+		Set<@Nullable Object> keys = null; // The key objects read so far, by identity, from the first repeat on
+		int dropped = 0;
+		for (int i = 0; i < read.size(); i += 2) {
+			Object key = read.get(i);
+			Object value = read.get(i + 1);
+			int size = copy.size();
+			Object previous = copy.put(key, value); // Hash each key once, so a key cannot land in two buckets
+			if (copy.size() > size) {
+				if (keys != null) keys.add(key);
+			} else {
+				if (keys == null) keys = identitySetOf(copy.keySet());
+				// An equal but different key drops its entry. The same key again drops nothing unless its value differs.
+				if (keys.add(key) || !Objects.equals(previous, value)) ++dropped;
+			}
+		}
+		if (dropped > 0)
+			throw new IllegalArgumentException(format("Parameters.mapOf copies its map with equals and hashCode, "
+					+ "which would drop %d of the %d entries it read: the map holds different keys that are equal under "
+					+ "equals, returns a key twice with different values, or another thread changed it during the call",
+					dropped, entries));
+		return new DefaultTypedParameter(mapOfKV, Collections.unmodifiableMap(copy));
+	}
+
+	/** An identity set of these objects, so a copy can tell an object read again from an equal but different one. */
+	@NonNull
+	private static Set<@Nullable Object> identitySetOf(@NonNull Collection<?> objects) {
+		Set<@Nullable Object> identities = Collections.newSetFromMap(new IdentityHashMap<>(objects.size() * 2));
+		identities.addAll(objects);
+		return identities;
+	}
+
+	/** The initial capacity at which a hash copy of {@code size} elements need not resize, as its copy constructor uses. */
+	private static int copyCapacity(int size) {
+		return Math.max((int) (size / .75f) + 1, 16);
 	}
 }

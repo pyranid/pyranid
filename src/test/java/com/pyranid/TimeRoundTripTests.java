@@ -100,7 +100,7 @@ class TimeRoundTripTests {
 	}
 
 	private static <T> T map(ResultSetMapper mapper, Database database, ResultSet rows, Class<T> type) throws Exception {
-		StatementContext<T> context = StatementContext.with(Statement.of("legacy-time-reader", "SELECT clock"), database).build();
+		StatementContext<T> context = StatementContext.<T>with(Statement.of("legacy-time-reader", "SELECT clock"), database).build();
 		return mapper.map(context, rows, type, new InstanceProvider() {}).orElseThrow();
 	}
 

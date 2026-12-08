@@ -241,6 +241,10 @@ public interface MetricsCollector {
 	/**
 	 * Called after Pyranid successfully commits a physical JDBC transaction.
 	 * <p>
+	 * On SQLite, also called when {@link java.sql.Connection#commit()} throws after SQLite committed, because Xerial's
+	 * {@code commit()} then failed to begin the next transaction and Pyranid's rollback listener shows that the commit
+	 * applied.
+	 * <p>
 	 * The duration measures the commit attempt, not the transaction lifetime. Its clock starts immediately before
 	 * {@link java.sql.Connection#commit()}, after user work, connection-lock acquisition, and pre-commit validation.
 	 *
@@ -257,8 +261,9 @@ public interface MetricsCollector {
 	/**
 	 * Called after Pyranid fails to commit a physical JDBC transaction.
 	 * <p>
-	 * Reported when the JDBC commit call throws. It does not establish that the driver never received the commit, nor
-	 * that the commit did not succeed. A completion that refuses the commit before issuing it, such as pre-commit
+	 * Reported when the JDBC commit call throws, unless on SQLite Pyranid's rollback listener shows that the commit applied
+	 * (see {@link #didCommitPhysicalTransaction(Transaction, DatabaseType, Duration)}). It does not establish that the driver
+	 * never received the commit, nor that the commit did not succeed. A completion that refuses the commit before issuing it, such as pre-commit
 	 * validation or a savepoint-scope ownership conflict, fails the transaction without reaching this callback.
 	 *
 	 * @param transaction      transaction whose commit failed
@@ -277,6 +282,9 @@ public interface MetricsCollector {
 	/**
 	 * Called after Pyranid successfully rolls back a physical JDBC transaction.
 	 * <p>
+	 * On SQLite, also called when {@link java.sql.Connection#rollback()} throws after SQLite rolled back, because Xerial's
+	 * {@code rollback()} then failed to begin the next transaction and Pyranid's rollback listener saw the rollback.
+	 * <p>
 	 * The duration starts immediately before {@link java.sql.Connection#rollback()}; it excludes preceding user work
 	 * and connection-lock acquisition, rather than measuring the transaction lifetime.
 	 *
@@ -293,7 +301,8 @@ public interface MetricsCollector {
 	/**
 	 * Called after Pyranid fails to roll back a physical JDBC transaction.
 	 * <p>
-	 * Reported when the JDBC rollback call throws. A failure in success diagnostics after the driver acknowledges
+	 * Reported when the JDBC rollback call throws, unless on SQLite Pyranid's rollback listener saw the rollback (see
+	 * {@link #didRollbackPhysicalTransaction(Transaction, DatabaseType, Duration)}). A failure in success diagnostics after the driver acknowledges
 	 * rollback does not reach this callback or change the known rolled-back outcome.
 	 *
 	 * @param transaction      transaction whose rollback failed
@@ -899,11 +908,20 @@ public interface MetricsCollector {
 		SET_READ_ONLY,
 
 		/**
-		 * Preparing or installing the SQLite rollback listener on the acquired connection failed.
+		 * Preparing or installing the SQLite rollback listener on the acquired connection failed, including because the driver's
+		 * connection beneath it was closed.
 		 *
 		 * @since 4.10.0
 		 */
-		INSTALL_SQLITE_ROLLBACK_LISTENER
+		INSTALL_SQLITE_ROLLBACK_LISTENER,
+
+		/**
+		 * The acquired SQLite connection already had autocommit disabled, and checking that SQLite has the transaction open
+		 * that this implies failed or found none.
+		 *
+		 * @since 4.10.0
+		 */
+		CHECK_SQLITE_TRANSACTION
 	}
 
 	/**

@@ -75,6 +75,16 @@ final class TransactionCoordinator {
 		return Optional.of(transaction);
 	}
 
+	/**
+	 * A callback's result as the caller's type. A null {@code Optional} keeps its existing meaning, empty. Optional is
+	 * immutable, so an {@code Optional<? extends T>} is safely an {@code Optional<T>}.
+	 */
+	@SuppressWarnings("unchecked")
+	@NonNull
+	static <T> Optional<T> callbackResult(@Nullable Optional<? extends T> result) {
+		return result == null ? Optional.empty() : (Optional<T>) result;
+	}
+
 	static boolean hasAmbientTransaction() {
 		Deque<Transaction> transactionStack = TRANSACTION_STACK_HOLDER.get();
 		return transactionStack != null && !transactionStack.isEmpty();
@@ -119,12 +129,12 @@ final class TransactionCoordinator {
 
 	@NonNull
 	<T> Optional<T> run(@NonNull TransactionOptions transactionOptions,
-			@NonNull ReturningTransactionalOperation<T> transactionalOperation) {
-		return runAttempt(transactionOptions, transactionalOperation).attemptedValue();
+			@NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
+		return this.<T>runAttempt(transactionOptions, transactionalOperation).attemptedValue();
 	}
 
 	<T> Execution<T> runAttempt(TransactionOptions transactionOptions,
-			ReturningTransactionalOperation<T> transactionalOperation) {
+			ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		Execution<T> execution = executeBoundary(transactionOptions, transactionalOperation, false);
 		rethrowFailure(execution.completion().getFailure().orElse(null));
 		return execution;
@@ -132,7 +142,7 @@ final class TransactionCoordinator {
 
 	@NonNull
 	<T> TransactionOutcome<T> runWithOutcome(@NonNull TransactionOptions transactionOptions,
-			@NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+			@NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		Execution<T> execution = executeBoundary(transactionOptions, transactionalOperation, true);
 		Throwable failure = execution.completion().getFailure().orElse(null);
 		if (failure instanceof Error error) throw error;
@@ -140,7 +150,7 @@ final class TransactionCoordinator {
 	}
 
 	private <T> Execution<T> executeBoundary(TransactionOptions transactionOptions,
-			ReturningTransactionalOperation<T> transactionalOperation, boolean captureFailure) {
+			ReturningTransactionalOperation<? extends T> transactionalOperation, boolean captureFailure) {
 		requireNonNull(transactionOptions);
 		requireNonNull(transactionalOperation);
 		Transaction transaction = new Transaction(this.dataSource, transactionOptions, this.metrics, this.databaseType);
@@ -158,7 +168,7 @@ final class TransactionCoordinator {
 	}
 
 	private <T> Execution<T> execute(Transaction transaction, TransactionOptions transactionOptions,
-			ReturningTransactionalOperation<T> transactionalOperation, boolean captureFailure) {
+			ReturningTransactionalOperation<? extends T> transactionalOperation, boolean captureFailure) {
 		Deque<Transaction> transactionStack = transactionStackForPush();
 		Long enclosingTransactionId = transactionStack.isEmpty() ? null : transactionStack.peek().id();
 		transactionStack.push(transaction);
@@ -175,9 +185,8 @@ final class TransactionCoordinator {
 
 		try {
 			try {
-				Optional<T> returnValue = transactionalOperation.perform();
 				// Capture before any completion step can fail, normalizing the existing null-Optional convention.
-				attemptedValue = returnValue == null ? Optional.empty() : returnValue;
+				attemptedValue = callbackResult(transactionalOperation.perform());
 			} finally {
 				// Close public admission before waiting for the JDBC lock on either the success or failure path.
 				transaction.beginCompletion();
@@ -260,10 +269,10 @@ final class TransactionCoordinator {
 			boolean physicalTransactionBeganSuccessfully = false;
 			boolean completionFailed = commitFailed || rollbackFailed;
 			boolean physicalRollbackKnown = !rollbackFailed || transaction.didPhysicalRollbackSucceed();
-			boolean commitSerializationFailureRolledBack = commitFailed && physicalRollbackKnown
-					&& transaction.didCommitFailWithSerializationFailure();
+			boolean commitNotAppliedRolledBack = commitFailed && physicalRollbackKnown
+					&& transaction.didCommitFailWithoutApplying();
 			boolean transactionOutcomeIndeterminate = transaction.sqliteOutcomeUncertain()
-							|| (commitFailed && !commitSerializationFailureRolledBack)
+							|| (commitFailed && !commitNotAppliedRolledBack)
 							|| (!physicalRollbackKnown && transaction.couldApplicationWorkHaveExecuted());
 			boolean discardConnection = completionFailed || transaction.didPhysicalTransactionBeginFail();
 			TransactionResult result = transactionResult(committed, transactionOutcomeIndeterminate);
@@ -378,8 +387,7 @@ final class TransactionCoordinator {
 						transaction.rollback();
 					} catch (Throwable rollbackException) {
 						rollbackFailed = true;
-						if (primary != rollbackException)
-							primary.addSuppressed(rollbackException);
+						Database.appendCleanupFailure(primary, rollbackException);
 					}
 				}
 			} finally {
@@ -409,16 +417,33 @@ final class TransactionCoordinator {
 																		 boolean discardConnection) {
 		requireNonNull(transaction);
 		boolean abortRequired = discardConnection || transaction.requiresDiscardAfterSqliteRollback();
+		boolean sqlite = this.databaseType == DatabaseType.SQLITE;
+		boolean sqliteResettable = sqlite;
 		try {
 			transaction.detachSqliteRollbackMonitor();
 		} catch (Throwable failure) {
 			cleanupFailure = appendSuppressed(cleanupFailure, failure);
 			abortRequired = true;
+			// The listener may still be registered on the connection.
+			sqliteResettable = false;
+		}
+
+		// Xerial's abort() does nothing, so a SQLite connection is reset instead when it can be. The reset rolls back whatever
+		// is still open before autocommit is restored.
+		boolean sqliteReset = false;
+		if (abortRequired && sqliteResettable) {
+			try {
+				transaction.resetSqliteTransactionState();
+				abortRequired = false;
+				sqliteReset = true;
+			} catch (Throwable cleanupException) {
+				cleanupFailure = appendSuppressed(cleanupFailure, cleanupException);
+			}
 		}
 
 		// A begin, commit, or rollback failure makes the connection unsafe to restore and reuse, even when the logical outcome
 		// is known. When the outcome is unknown, restoring auto-commit to true is especially dangerous because it can commit
-		// work that Pyranid meant to roll back.
+		// work that Pyranid meant to roll back. A SQLite reset has already rolled back whatever was open.
 		if (!abortRequired) {
 			try {
 				transaction.restoreTransactionIsolationIfNeeded();
@@ -436,10 +461,17 @@ final class TransactionCoordinator {
 				}
 			}
 
-			if (!abortRequired && transaction.getInitialAutoCommit().isPresent() && transaction.getInitialAutoCommit().get()) {
+			Boolean initialAutoCommit = transaction.getInitialAutoCommit().orElse(null);
+			// Autocommit was true initially, so it is restored now that the transaction has completed. After a SQLite reset of a
+			// connection acquired with autocommit disabled, it is set to false again through the data source's connection. If the
+			// setting is still false, the reset has begun an empty transaction and the driver ignores the call, but a pool that
+			// tracks changes, as HikariCP does, then restores its own default: a connection whose setting other code left false
+			// may come from a pool whose default is autocommit, and must not keep that transaction open for later statements. If
+			// an unguarded handle turned autocommit on, the call begins a transaction again, as any change to false does.
+			boolean autoCommitToSet = Boolean.TRUE.equals(initialAutoCommit) || (sqliteReset && Boolean.FALSE.equals(initialAutoCommit));
+			if (!abortRequired && autoCommitToSet) {
 				try {
-					// Autocommit was true initially, so restoring to true now that transaction has completed
-					transaction.setAutoCommit(true);
+					transaction.setAutoCommit(initialAutoCommit);
 				} catch (Throwable cleanupException) {
 					cleanupFailure = appendSuppressed(cleanupFailure, cleanupException);
 					abortRequired = true;
@@ -459,6 +491,14 @@ final class TransactionCoordinator {
 					abortConnection(connection);
 				} catch (Throwable cleanupException) {
 					cleanupFailure = appendSuppressed(cleanupFailure, cleanupException);
+				}
+
+				if (sqlite) {
+					try {
+						closeSqliteNativeConnection(connection);
+					} catch (Throwable cleanupException) {
+						cleanupFailure = appendSuppressed(cleanupFailure, cleanupException);
+					}
 				}
 			}
 
@@ -502,6 +542,21 @@ final class TransactionCoordinator {
 		}
 	}
 
+	/**
+	 * Closes the Xerial connection beneath any pool wrapper, as {@code abort} would on another driver. A pool can still hand
+	 * the closed connection out until its validation notices, and every use of it fails.
+	 */
+	private void closeSqliteNativeConnection(@NonNull Connection connection) {
+		requireNonNull(connection);
+
+		try {
+			SqliteDialect.NativeConnection handle = SqliteDialect.nativeConnection(connection);
+			if (handle != null) ((Connection) handle.connection()).close();
+		} catch (SQLException e) {
+			throw DatabaseException.wrapSafely("Unable to close native SQLite connection", e, this.databaseType.dialect());
+		}
+	}
+
 	@NonNull
 	private static TransactionResult transactionResult(@NonNull Boolean committed,
 																				 @NonNull Boolean transactionOutcomeIndeterminate) {
@@ -539,7 +594,7 @@ final class TransactionCoordinator {
 
 	@NonNull
 	<T> Optional<T> participate(@NonNull Transaction transaction,
-																		 @NonNull ReturningTransactionalOperation<T> transactionalOperation) {
+																		 @NonNull ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		requireNonNull(transaction);
 		requireNonNull(transactionalOperation);
 
@@ -554,14 +609,13 @@ final class TransactionCoordinator {
 	}
 
 	private <T> Optional<T> participateInContext(Transaction transaction,
-			ReturningTransactionalOperation<T> transactionalOperation) {
+			ReturningTransactionalOperation<? extends T> transactionalOperation) {
 		Deque<Transaction> transactionStack = transactionStackForPush();
 		transactionStack.push(transaction);
 		Throwable thrown = null;
 
 		try {
-			Optional<T> returnValue = transactionalOperation.perform();
-			return returnValue == null ? Optional.empty() : returnValue;
+			return callbackResult(transactionalOperation.perform());
 		} catch (RuntimeException e) {
 			thrown = e;
 			setRollbackOnlyAfterParticipationFailure(transaction, e);

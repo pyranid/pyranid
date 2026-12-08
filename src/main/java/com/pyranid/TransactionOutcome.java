@@ -89,7 +89,9 @@ public final class TransactionOutcome<T> {
 	/**
 	 * Gets the final invocation failure the traditional transaction API would throw, retaining its identity,
 	 * wrapping and suppressed failures. A committed transaction can have a failure, while normal rollback-only
-	 * completion has none. Unrecognized failures, including programming errors, should normally be rethrown.
+	 * completion has none unless completion reports one: a physical begin failure the callback caught, a refusal after
+	 * uncertain internal parameter-metadata protection, a failed rollback, connection cleanup or post-transaction hook, or
+	 * an uncertain SQLite outcome. Unrecognized failures, including programming errors, should normally be rethrown.
 	 *
 	 * @return the invocation failure, or empty for successful invocation completion
 	 */

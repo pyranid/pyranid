@@ -823,13 +823,13 @@ class DefaultResultSetMapper implements ResultSetMapper {
 					}
 
 					if (!b.targetRawClass.isInstance(val)) {
-						String resultSetTypeDescription = val.getClass().toString();
+						String resultSetTypeDescription = GuardedJdbcValue.describeValueType(val);
 						throw new DatabaseException(format(
 								"Property '%s' of %s expects type %s, but the ResultSet produced %s. "
-										+ "Consider providing a %s to %s to detect instances of %s and convert them to %s",
+										+ "Use a %s with %s to convert the selected value to %s",
 								b.propertyName, resultSetRowType, b.targetRawClass, resultSetTypeDescription,
 								CustomColumnMapper.class.getSimpleName(), DefaultResultSetMapper.class.getSimpleName(),
-								resultSetTypeDescription, b.targetRawClass));
+								b.targetRawClass));
 					}
 
 					args[b.recordArgIndexOrMinusOne] = val;
@@ -873,13 +873,13 @@ class DefaultResultSetMapper implements ResultSetMapper {
 					}
 
 					if (!b.targetRawClass.isInstance(val)) {
-						String resultSetTypeDescription = val.getClass().toString();
+						String resultSetTypeDescription = GuardedJdbcValue.describeValueType(val);
 						throw new DatabaseException(format(
 								"Property '%s' of %s has a write method of type %s, but the ResultSet type %s does not match. "
-										+ "Consider providing a %s to %s to detect instances of %s and convert them to %s",
+										+ "Use a %s with %s to convert the selected value to %s",
 								b.propertyName, resultSetRowType, b.targetRawClass, resultSetTypeDescription,
 								CustomColumnMapper.class.getSimpleName(), DefaultResultSetMapper.class.getSimpleName(),
-								resultSetTypeDescription, b.targetRawClass));
+								b.targetRawClass));
 					}
 
 					b.setterOrNull.invoke(object, val);
@@ -1195,7 +1195,8 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			value = customRawRead && (customRaw instanceof ResultSet || resultClass.isArray()
 					|| resultClass == List.class || resultClass == Set.class)
 					? customRaw : resultSet.getObject(1);
-		} else if (isJavaTimeTarget(resultClass) && isCharacterSqlType(resultSetMetaData.getColumnType(1))) {
+		} else if (isJavaTimeTarget(resultClass) && isCharacterSqlType(resultSetMetaData.getColumnType(1))
+				&& !sqliteDriverReadsScalarText(statementContext, resultSet, resources)) {
 			// Drivers may normalize invalid calendar fields in typed getters. Keep the original text
 			// and use the same strict conversions as record, bean and container targets.
 			value = resultSet.getObject(1);
@@ -1211,7 +1212,10 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			if (jdbcType == Types.DATE || jdbcType == Types.TIMESTAMP || withZone)
 				value = readColumn(columnReaderFor(resultSetMetaData, statementContext, 1), resultSet, statementContext, 1, resources);
 			else if (resultClass == java.sql.Date.class)
-				value = TemporalReaders.asLocalDate(resultSet, 1, statementContext, resultSetMetaData);
+				// Read Pyranid's own timestamp text as its TIMESTAMP column would be read.
+				value = sqliteOwnTimestampText(statementContext, resultSet, resources) != null
+						? TemporalReaders.readSqliteTimestamp(resultSet, statementContext, 1)
+						: TemporalReaders.asLocalDate(resultSet, 1, statementContext, resultSetMetaData);
 			else if (resultClass == Date.class)
 				value = TemporalReaders.asInstant(resultSet, 1, statementContext, resultSetMetaData);
 			else
@@ -1223,15 +1227,19 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		} else if (resultClass == LocalDate.class) {
 			value = TemporalReaders.asLocalDate(resultSet, 1, statementContext, resultSetMetaData);
 		} else if (resultClass == LocalTime.class) {
-			value = TemporalReaders.asLocalTime(resultSet, 1, statementContext, resultSetMetaData);
+			// Pyranid's own timestamp text is not a time, so it gets the strict conversion's error.
+			String ownText = sqliteOwnTimestampText(statementContext, resultSet, resources);
+			value = ownText != null ? ownText : TemporalReaders.asLocalTime(resultSet, 1, statementContext, resultSetMetaData);
 		} else if (resultClass == LocalDateTime.class) {
 			value = TemporalReaders.asLocalDateTime(resultSet, 1, statementContext, resultSetMetaData);
 		} else if (resultClass == OffsetTime.class) {
-			value = TemporalReaders.asOffsetTime(resultSet, 1, statementContext, resultSetMetaData);
+			String ownText = sqliteOwnTimestampText(statementContext, resultSet, resources);
+			value = ownText != null ? ownText : TemporalReaders.asOffsetTime(resultSet, 1, statementContext, resultSetMetaData);
 		} else if (resultClass == OffsetDateTime.class) {
 			value = TemporalReaders.asOffsetDateTime(resultSet, 1, statementContext, resultSetMetaData);
 		} else if (resultClass == java.sql.Time.class) {
-			value = TemporalReaders.asLocalTime(resultSet, 1, statementContext, resultSetMetaData);
+			String ownText = sqliteOwnTimestampText(statementContext, resultSet, resources);
+			value = ownText != null ? ownText : TemporalReaders.asLocalTime(resultSet, 1, statementContext, resultSetMetaData);
 		} else if (resultClass == ZoneId.class || resultClass == ZoneOffset.class || resultClass == TimeZone.class || resultClass == Locale.class
 				|| resultClass == Currency.class || resultClass == YearMonth.class) {
 			value = resultSet.getString(1);
@@ -1254,7 +1262,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 					? convertResultSetValueToTargetType(statementContext, value, targetType, resources)
 					: convertDetachedValue(statementContext, value, targetType, resources);
 			if (value != null && !boxed.isInstance(value))
-				throw new DatabaseException("Cannot map " + value.getClass().getName() + " to " + resultClass.getName());
+				throw new DatabaseException("Cannot map " + GuardedJdbcValue.describeValueType(value) + " to " + resultClass.getName());
 		}
 
 		if (standardType && resultClass == Object.class && this.detachLobValues)
@@ -1867,7 +1875,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		Object converted = convertResultSetValueToTargetType(context, value, target, resources);
 		if (converted != null && !boxedClass(target.getRawClass()).isInstance(converted))
 			throw new DatabaseException(format("SQL MAP entry %s %s of type %s cannot be mapped to %s",
-					index, key ? "key" : "value", value.getClass().getName(), target.getType().getTypeName()));
+					index, key ? "key" : "value", GuardedJdbcValue.describeValueType(converted), target.getType().getTypeName()));
 		return converted;
 	}
 
@@ -2235,7 +2243,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			}
 
 			throw new DatabaseException(format("Cannot map %s to %s",
-					resultSetValue.getClass().getName(), propertyType.getSimpleName()));
+					GuardedJdbcValue.describeValueType(resultSetValue), propertyType.getSimpleName()));
 		}
 
 		return resultSetValue;
@@ -2514,7 +2522,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 
 		if (converted != null && !targetClass.isInstance(converted)) {
 			throw new DatabaseException(format("SQL ARRAY element %s of type %s cannot be mapped to %s",
-					elementIndex, value.getClass().getName(), targetClass.getName()));
+					elementIndex, GuardedJdbcValue.describeValueType(converted), targetClass.getName()));
 		}
 
 		return converted;
@@ -2762,7 +2770,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 				if (value != null && !checkedType.isInstance(value)) {
 					throw new DatabaseException(format(
 							"STRUCT attribute '%s' for record component '%s' of %s expects type %s, but the STRUCT produced %s",
-							attributeName, recordComponent.getName(), recordClass, targetType.getType(), value.getClass()));
+							attributeName, recordComponent.getName(), recordClass, targetType.getType(), GuardedJdbcValue.describeValueType(value)));
 				}
 
 				args[i] = value;
@@ -2902,6 +2910,34 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		} catch (NumberFormatException e) {
 			throw new DatabaseException(format("Unable to interpret numeric value '%s'", number), e);
 		}
+	}
+
+	/**
+	 * A custom SQLite date format keeps the driver's reading of a scalar's character column, such as a TEXT column or
+	 * {@code MAX} over a TIMESTAMP column, as in 4.9. The branches after the strict one read it through the driver.
+	 */
+	private static boolean sqliteDriverReadsScalarText(StatementContext<?> statementContext, ResultSet resultSet,
+			MappingResources resources) throws SQLException {
+		String format = customSqliteDateFormat(statementContext, resultSet, resources);
+		return format != null && TemporalReaders.driverReadsSqliteText(format, resultSet.getObject(1));
+	}
+
+	/** Under a custom SQLite date format, the scalar's text if Pyranid's binding wrote it and the format could not. */
+	@Nullable
+	private static String sqliteOwnTimestampText(StatementContext<?> statementContext, ResultSet resultSet,
+			MappingResources resources) throws SQLException {
+		String format = customSqliteDateFormat(statementContext, resultSet, resources);
+		if (format == null) return null;
+		Object raw = resultSet.getObject(1);
+		return TemporalReaders.driverReadsSqliteText(format, raw) ? null : (String) raw;
+	}
+
+	@Nullable
+	private static String customSqliteDateFormat(StatementContext<?> statementContext, ResultSet resultSet,
+			MappingResources resources) throws SQLException {
+		if (!(statementContext.getDatabaseDialect() instanceof SqliteDialect)) return null;
+		String format = resources.sqliteDateStringFormat(resultSet);
+		return TemporalReaders.isCustomSqliteDateFormat(format) ? format : null;
 	}
 
 	private static boolean isJavaTimeTarget(Class<?> target) {
@@ -3608,10 +3644,23 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			return infinity == 0 ? ts.toLocalDateTime() : infinity > 0 ? LocalDateTime.MAX : LocalDateTime.MIN;
 		}
 
+		static boolean isCustomSqliteDateFormat(@Nullable String format) {
+			return format != null && !DEFAULT_SQLITE_TIMESTAMP_FORMAT.equals(format);
+		}
+
+		/**
+		 * Under a custom SQLite date format, the driver reads every value except text that Pyranid's own binding wrote
+		 * and that the format could not have written.
+		 */
+		static boolean driverReadsSqliteText(@NonNull String customFormat, @Nullable Object raw) {
+			return !(raw instanceof String text && SqliteDialect.isUnambiguousWrittenTimestampText(text, customFormat));
+		}
+
 		/**
 		 * SQLite stores java.time timestamps as text. Its typed/classic getters can normalize invalid
 		 * dates or interpret a nanosecond fraction as milliseconds, so parse standard text strictly before
-		 * driver conversion. Explicit custom JDBC date formats take precedence and retain the driver's interpretation.
+		 * driver conversion. Explicit custom JDBC date formats take precedence and retain the driver's interpretation,
+		 * except for the ISO-8601 text Pyranid's binding writes when the format could not have written it.
 		 * Keep an explicit offset until the target type is known: converting through
 		 * wall time would lose which occurrence of a daylight-saving overlap the value represents.
 		 */
@@ -3620,11 +3669,10 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			Object raw = rs.getObject(col);
 			if (raw == null) return null;
 			if (raw instanceof String text) {
-				String normalized = text.trim();
 				String format = SqliteDialect.configuredDateStringFormat(rs);
-				if (format != null && !DEFAULT_SQLITE_TIMESTAMP_FORMAT.equals(format))
+				if (isCustomSqliteDateFormat(format) && driverReadsSqliteText(format, text))
 					return asJdbcLocalDateTime(rs, col, ctx, false);
-				normalized = normalized.replace(' ', 'T');
+				String normalized = text.trim().replace(' ', 'T');
 				if (!ISO_TIMESTAMP_SEPARATOR.matcher(normalized).lookingAt())
 					return LocalDate.parse(normalized).atStartOfDay();
 				TemporalAccessor parsed = DateTimeFormatter.ISO_DATE_TIME.parse(normalized);
@@ -3749,7 +3797,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 				default -> throw new DatabaseException("Cannot map text to boolean; expected true/false, yes/no, on/off, 1/0 or an unambiguous word prefix");
 			};
 		}
-		throw new DatabaseException("Cannot map a value of type " + value.getClass().getName() + " to boolean");
+		throw new DatabaseException("Cannot map a value of type " + GuardedJdbcValue.describeValueType(value) + " to boolean");
 	}
 
 	@Nullable
@@ -3767,7 +3815,7 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			return number;
 
 		throw new DatabaseException(format("Cannot map value '%s' (%s) to %s",
-				value, value.getClass().getName(), targetType.getSimpleName()));
+				value, GuardedJdbcValue.describeValueType(value), targetType.getSimpleName()));
 	}
 
 	/**

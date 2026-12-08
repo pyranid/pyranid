@@ -191,7 +191,7 @@ public class StatementFailureTimingTests {
 	@Test
 	public void manuallyBuiltLogsLeaveElapsedAbsentAndKeepTotalAsPhaseSum() {
 		Harness harness = new Harness("none");
-		StatementContext<Void> context = StatementContext.with(Statement.of("timing", "SELECT 1"), harness.database).build();
+		StatementContext<Void> context = StatementContext.<Void>with(Statement.of("timing", "SELECT 1"), harness.database).build();
 		StatementLog<?> manual = StatementLog.withStatementContext(context).executionDuration(Duration.ofSeconds(2)).build();
 		Assertions.assertTrue(manual.getElapsedDuration().isEmpty());
 		Assertions.assertEquals(Duration.ofSeconds(2), manual.getTotalDuration());

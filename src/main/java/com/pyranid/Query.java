@@ -102,7 +102,7 @@ public interface Query {
 	 * @return this builder, for chaining
 	 */
 	@NonNull
-	Query bindAll(@NonNull Map<@NonNull String, @Nullable Object> parameters);
+	Query bindAll(@NonNull Map<@NonNull String, ? extends @Nullable Object> parameters);
 
 	/**
 	 * Associates an identifier with this query for logging/diagnostics.
@@ -316,6 +316,14 @@ public interface Query {
 	 * The stream must be consumed within the scope of the transaction or connection that created it.
 	 * If the stream participates in a Pyranid transaction, it must also be closed by the thread that opened it.
 	 * <p>
+	 * Only the end of the result ends the stream. When fetching or mapping a row fails, or closing the cursor after the
+	 * last row fails, Pyranid closes the stream and throws that failure. The next {@code hasNext()} or {@code next()} on
+	 * the stream's iterator then throws {@link IllegalStateException} with the failure as its cause, rather than reporting
+	 * that no rows are left, as does the first call after the stream was closed before {@code hasNext()} reported its end.
+	 * After that, the iterator reports no more rows, and if {@code streamFunction} returns normally, this method throws
+	 * {@link IllegalStateException} with the failure, if any, as its cause. Once {@code hasNext()} has returned
+	 * {@code false}, it keeps returning {@code false}.
+	 * <p>
 	 * PostgreSQL streams default to a fetch size of 256 inside and outside Pyranid transactions. Outside a transaction,
 	 * Pyranid temporarily disables autocommit to enable cursor fetching. MariaDB uses forward-only/read-only statements
 	 * and a default fetch size of 256. MySQL uses row streaming unless a positive hint and Connector/J's
@@ -335,7 +343,7 @@ public interface Query {
 	 */
 	@Nullable
 	<T, R> R fetchStream(@NonNull Class<T> resultType,
-											 @NonNull Function<Stream<@Nullable T>, R> streamFunction);
+											 @NonNull Function<? super Stream<@Nullable T>, ? extends R> streamFunction);
 
 	/**
 	 * Projects a query with at most one physical row. More than one row raises a {@link DatabaseException}.
@@ -346,7 +354,7 @@ public interface Query {
 	 * @since 4.10.0
 	 */
 	@NonNull
-	default <T> Optional<@NonNull T> fetchObject(@NonNull RowMapper<T> mapper) {
+	default <T> Optional<@NonNull T> fetchObject(@NonNull RowMapper<? extends T> mapper) {
 		throw new UnsupportedOperationException("This Query does not support row mapper projections");
 	}
 
@@ -359,7 +367,7 @@ public interface Query {
 	 * @since 4.10.0
 	 */
 	@NonNull
-	default <T> List<@Nullable T> fetchList(@NonNull RowMapper<T> mapper) {
+	default <T> List<@Nullable T> fetchList(@NonNull RowMapper<? extends T> mapper) {
 		throw new UnsupportedOperationException("This Query does not support row mapper projections");
 	}
 
@@ -374,8 +382,8 @@ public interface Query {
 	 * @since 4.10.0
 	 */
 	@Nullable
-	default <T, R> R fetchStream(@NonNull RowMapper<T> mapper,
-			@NonNull Function<@NonNull Stream<@Nullable T>, ? extends @Nullable R> streamFunction) {
+	default <T, R> R fetchStream(@NonNull RowMapper<? extends T> mapper,
+			@NonNull Function<? super @NonNull Stream<@Nullable T>, ? extends @Nullable R> streamFunction) {
 		throw new UnsupportedOperationException("This Query does not support row mapper projections");
 	}
 
@@ -388,7 +396,7 @@ public interface Query {
 	 * @since 4.10.0
 	 */
 	@NonNull
-	default <T> Optional<@NonNull T> executeForObject(@NonNull RowMapper<T> mapper) {
+	default <T> Optional<@NonNull T> executeForObject(@NonNull RowMapper<? extends T> mapper) {
 		throw new UnsupportedOperationException("This Query does not support row mapper projections");
 	}
 
@@ -401,7 +409,7 @@ public interface Query {
 	 * @since 4.10.0
 	 */
 	@NonNull
-	default <T> List<@Nullable T> executeForList(@NonNull RowMapper<T> mapper) {
+	default <T> List<@Nullable T> executeForList(@NonNull RowMapper<? extends T> mapper) {
 		throw new UnsupportedOperationException("This Query does not support row mapper projections");
 	}
 
@@ -567,7 +575,7 @@ public interface Query {
 	 * @return the number of rows affected by the SQL statement per-group
 	 */
 	@NonNull
-	List<Long> executeBatch(@NonNull List<@NonNull Map<@NonNull String, @Nullable Object>> parameterGroups);
+	List<Long> executeBatch(@NonNull List<? extends @NonNull Map<@NonNull String, ? extends @Nullable Object>> parameterGroups);
 
 	/**
 	 * Reads parameter groups once, executing one chunk at a time and passing its immutable JDBC update counts
@@ -583,13 +591,17 @@ public interface Query {
 	 * committed when running outside a transaction. Enclose the call in
 	 * {@link Database#transaction(TransactionalOperation)} and let failures escape that boundary when every
 	 * chunk must commit together. In that case callbacks observe execution before the enclosing commit.
-	 * A retried transaction needs fresh or replayable input on every attempt. Its chunk callbacks can repeat.
+	 * A retried transaction needs fresh or replayable input on every attempt, so create the source inside the
+	 * transaction: an {@code Iterable} that returns the same iterator again resumes where the failed attempt
+	 * stopped and skips the groups that attempt read. Chunk callbacks can repeat.
 	 *
-	 * @param parameterGroups source of named parameter groups
+	 * @param <M> the type of each parameter group
+	 * @param parameterGroups source of named parameter groups, for example {@code stream::iterator}
 	 * @param onChunk consumer of the update counts for each successfully executed chunk
 	 * @since 4.10.0
 	 */
-	default void executeBatchIncrementally(@NonNull Iterable<? extends @NonNull Map<@NonNull String, ? extends @Nullable Object>> parameterGroups,
+	default <M extends @NonNull Map<@NonNull String, ? extends @Nullable Object>> void executeBatchIncrementally(
+			@NonNull Iterable<? extends @NonNull M> parameterGroups,
 			@NonNull Consumer<? super @NonNull List<@NonNull Long>> onChunk) {
 		throw new UnsupportedOperationException("executeBatchIncrementally is not supported by this Query implementation");
 	}

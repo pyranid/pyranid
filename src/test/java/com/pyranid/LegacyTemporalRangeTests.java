@@ -178,7 +178,7 @@ class LegacyTemporalRangeTests {
 		return Database.with(source, DatabaseType.POSTGRESQL).timeZone(zone).resultSetMapper(mapper).build();
 	}
 	private static <T> T map(Database database, ResultSet rows, Class<T> target) throws Exception {
-		StatementContext<T> context = StatementContext.with(Statement.of("legacy-range-row", "SELECT value"), database).build();
+		StatementContext<T> context = StatementContext.<T>with(Statement.of("legacy-range-row", "SELECT value"), database).build();
 		return database.getResultSetMapper().map(context, rows, target, new InstanceProvider() {}).orElseThrow();
 	}
 	private static Array array(Object value, int jdbcType) {

@@ -61,6 +61,8 @@ final class MappingResources implements AutoCloseable {
 	private int scalarJdbcType;
 	private @Nullable WeakReference<ResultSet> intervalResultSet;
 	private @Nullable Map<Integer, SqlIntervalSupport.SourceColumn> intervalColumns;
+	private @Nullable WeakReference<ResultSet> sqliteFormatResultSet;
+	private @Nullable String sqliteDateStringFormat;
 
 	/** Reuse only empty scopes; recursive mapper calls receive an independent scope. */
 	MappingResources acquire() {
@@ -80,6 +82,17 @@ final class MappingResources implements AutoCloseable {
 			this.scalarResultSet = cursor;
 		}
 		return this.scalarJdbcType;
+	}
+
+	/** A cursor's rows share one connection, so one reflective lookup of its SQLite date format serves them all. */
+	@Nullable
+	String sqliteDateStringFormat(ResultSet resultSet) throws SQLException {
+		if (this.sqliteFormatResultSet == null || !this.sqliteFormatResultSet.refersTo(resultSet)) {
+			String format = SqliteDialect.configuredDateStringFormat(resultSet);
+			this.sqliteDateStringFormat = format;
+			this.sqliteFormatResultSet = new WeakReference<>(resultSet);
+		}
+		return this.sqliteDateStringFormat;
 	}
 
 	/** Immutable interval declarations can outlive a row; the cursor identity remains weak. */
@@ -346,8 +359,9 @@ final class MappingResources implements AutoCloseable {
 
 	/** Reuses a JDBC view when multiple column bindings read the same source object. */
 	@Nullable Object mappedValue(@Nullable Object value) {
+		if (value == null || GuardedJdbcValue.isPlainClass(value.getClass())) return value;
 		StatementExecution execution = JdbcCallbackContext.current();
-		if (value == null || execution == null) return value;
+		if (execution == null) return value;
 		if (this.mappedValues != null && this.mappedValues.containsKey(value)) return this.mappedValues.get(value);
 		try {
 			execution.checkReturnedArrays(value);

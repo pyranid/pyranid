@@ -28,7 +28,9 @@ import static java.util.Objects.requireNonNull;
  * Immutable observation of one completed transaction boundary, after cleanup and post-transaction hooks.
  * <p>
  * The database result and the invocation failure describe different facts: a committed transaction can still fail
- * during cleanup or a post-transaction hook. A normal rollback-only return has no failure. Nested independent
+ * during cleanup or a post-transaction hook. A normal rollback-only return has no failure unless completion reports one: a
+ * physical begin failure the callback caught, a refusal after uncertain internal parameter-metadata protection, a failed
+ * rollback, connection cleanup or post-transaction hook, or an uncertain SQLite outcome. Nested independent
  * transactions have separate completions even when the same failure is observed by both boundaries.
  * <p>
  * The failure is the original throwable reference, not an immutable copy of that throwable.

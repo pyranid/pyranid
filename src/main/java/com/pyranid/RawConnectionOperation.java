@@ -51,6 +51,12 @@ import java.util.Optional;
  * refuses a {@link java.sql.Array} it would return, for example as an {@code Object} result, if the map could convert
  * its elements, their type cannot be determined, or they are themselves arrays. Request a driver-specific connection to
  * read the refused values.
+ * <p>
+ * Since 4.10.0, {@link #perform(Connection)} returns {@code Optional<? extends R>}, so a lambda may return a subtype's
+ * optional where the caller expects {@code R}. An implementing class may keep declaring {@code Optional<R>}. One that
+ * returns another operation's result, such as a decorator, gets {@code Optional<? extends R>} from it: return
+ * {@code delegate.perform(connection).map(value -> value)}, which also compiles against earlier versions, or declare
+ * {@code Optional<? extends R>}.
  *
  * @param <C> the connection type made available to the operation
  * @param <R> the operation result type
@@ -63,9 +69,9 @@ public interface RawConnectionOperation<C extends Connection, R> {
 	 * Performs raw JDBC work with the provided connection.
 	 *
 	 * @param connection connection to use
-	 * @return the operation result
+	 * @return the operation result, which may be of a subtype of {@code R}
 	 * @throws Exception if the operation fails
 	 */
 	@NonNull
-	Optional<R> perform(@NonNull C connection) throws Exception;
+	Optional<? extends R> perform(@NonNull C connection) throws Exception;
 }

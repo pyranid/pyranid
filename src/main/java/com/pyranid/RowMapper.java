@@ -28,6 +28,12 @@ import java.util.Optional;
  * Each invocation borrows a {@link Row} on its mapping thread until the callback returns.
  * If a mapper is shared by concurrent queries, its implementation must support concurrent calls,
  * including access to any captured state.
+ * <p>
+ * {@link #map(Row)} returns {@code Optional<? extends T>}, so a lambda may project a subtype where a query terminal
+ * expects {@code T}: {@code List<Vehicle> vehicles = query.fetchList(row -> row.as(Car.class))}. An implementing class
+ * may declare {@code Optional<T>} or a subtype's optional as its return type. One that returns another mapper's result
+ * gets {@code Optional<? extends T>} from it: return {@code delegate.map(row).map(value -> value)}, or declare
+ * {@code Optional<? extends T>}.
  *
  * @param <T> projected value type
  * @since 4.10.0
@@ -43,9 +49,9 @@ public interface RowMapper<T extends @Nullable Object> {
 	 * An {@link Error} propagates unchanged.
 	 *
 	 * @param row view valid for this invocation
-	 * @return the projected value, or an empty optional for a null result
+	 * @return the projected value, which may be of a subtype of {@code T}, or an empty optional for a null result
 	 * @throws SQLException if a JDBC read fails
 	 * @since 4.10.0
 	 */
-	@NonNull Optional<@NonNull T> map(@NonNull Row row) throws SQLException;
+	@NonNull Optional<? extends @NonNull T> map(@NonNull Row row) throws SQLException;
 }

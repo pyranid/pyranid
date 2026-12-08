@@ -27,6 +27,7 @@ import org.testcontainers.utility.DockerImageName;
 import javax.sql.DataSource;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.sql.RowId;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -67,6 +68,29 @@ public class OracleIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 		Assertions.assertTrue(exception.getMessage().contains("Oracle generated-key retrieval requires explicit key column names"));
 		Assertions.assertEquals(0L, countRows(db, table),
 				"Oracle no-column generated-key guard should reject before executing the insert");
+	}
+
+	@Test
+	public void testMappedRowIdsKeepOracleValueOperationsAcrossReads() throws Exception {
+		Database db = database();
+		String table = "pyr_oracle_rowid_values";
+		recreateTable(db, table, "CREATE TABLE " + table + " (id NUMBER PRIMARY KEY)");
+		db.query("INSERT INTO " + table + " VALUES (1)").execute();
+
+		RowId first = Assertions.assertInstanceOf(RowId.class,
+				db.query("SELECT ROWID FROM " + table).fetchObject(Object.class).orElseThrow());
+		RowId second = db.query("SELECT ROWID FROM " + table)
+				.fetchObject(row -> java.util.Optional.of(row.resultSet().getRowId(1))).orElseThrow();
+		String text = db.query("SELECT ROWIDTOCHAR(ROWID) FROM " + table).fetchObject(String.class).orElseThrow();
+		Assertions.assertEquals(text, first.toString());
+		Assertions.assertEquals(text, second.toString());
+		Assertions.assertEquals(first, second);
+		Assertions.assertEquals(second, first);
+		// ojdbc's ROWID compares contents but inherits Object.hashCode(). Preserve the driver's behavior.
+		for (RowId id : java.util.List.of(first, second)) {
+			Assertions.assertEquals(Object.class, id.getClass().getMethod("hashCode").getDeclaringClass());
+			Assertions.assertEquals(System.identityHashCode(id), id.hashCode());
+		}
 	}
 
 	@Test

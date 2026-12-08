@@ -93,7 +93,7 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 		this(List.of());
 	}
 
-	DefaultPreparedStatementBinder(@NonNull List<CustomParameterBinder> customParameterBinders) {
+	DefaultPreparedStatementBinder(@NonNull List<? extends @NonNull CustomParameterBinder> customParameterBinders) {
 		requireNonNull(customParameterBinders);
 		this.customParameterBinders = List.copyOf(customParameterBinders);
 	}
@@ -185,6 +185,11 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 		} else {
 			normalizedParameter = normalizeParameter(statementContext, unwrappedParameter);
 		}
+
+		if (statementContext.getDatabaseType() == DatabaseType.SQLITE
+				&& (normalizedParameter instanceof LocalDateTime || normalizedParameter instanceof Instant
+						|| normalizedParameter instanceof OffsetDateTime))
+			parameterSqlTypeResolver.requireUnambiguousSqliteTimestamp(statementContext, parameterIndex);
 
 		if (normalizedParameter instanceof LocalDate localDate) {
 			if (requiresLocalTemporalSqlType(statementContext) && determineTemporalParameterSqlType(parameterSqlTypeResolver, parameterIndex, true)
@@ -824,6 +829,8 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 		private NullPointerException oracleParserFailure;
 		@Nullable
 		private Set<Integer> unavailableOracleIndices;
+		private boolean sqliteTimestampFormatChecked;
+		private @Nullable String ambiguousSqliteTimestampFormat;
 
 		ParameterSqlTypeResolver(@NonNull PreparedStatement preparedStatement) {
 			this(preparedStatement, false, false);
@@ -853,6 +860,23 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 
 		void noteParameterBound(int parameterIndex) {
 			if (this.protectPostgresMetadata && !this.initialized) this.boundParameterIndices.add(parameterIndex);
+		}
+
+		private void requireUnambiguousSqliteTimestamp(StatementContext<?> context, int parameterIndex) throws SQLException {
+			if (!this.sqliteTimestampFormatChecked) {
+				String format = SqliteDialect.configuredDateStringFormat(this.preparedStatement);
+				if (format != null && SqliteTimestampText.mayBeWrittenUnder(format))
+					this.ambiguousSqliteTimestampFormat = format;
+				this.sqliteTimestampFormatChecked = true;
+			}
+			if (this.ambiguousSqliteTimestampFormat != null) {
+				List<String> names = context.getParameterNames();
+				String name = parameterIndex > 0 && parameterIndex <= names.size() ? names.get(parameterIndex - 1) : null;
+				throw new DatabaseException("Cannot bind SQLite timestamp parameter " + parameterIndex
+						+ (name == null ? "" : " (:" + name + ")") + " because date_string_format "
+						+ this.ambiguousSqliteTimestampFormat + " may produce Pyranid's nine-digit timestamp text. "
+						+ "Choose a distinguishable format or supply a custom binder for the stored representation.");
+			}
 		}
 
 		void prefetchRegisteredParameterSqlTypes() throws SQLException {

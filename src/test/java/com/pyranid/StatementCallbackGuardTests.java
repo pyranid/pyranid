@@ -26,6 +26,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Timer;
+import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -584,8 +586,10 @@ class StatementCallbackGuardTests {
 						return Optional.of(executed);
 					}).orElseThrow();
 					assertEquals("57014", failure.getSQLState(), scenario);
-					assertEquals(EXPIRED, cancelFailureOn(watchdog, retained.get(), IllegalStateException.class), scenario);
-					assertEquals(EXPIRED, assertThrows(IllegalStateException.class, retained.get()::cancel).getMessage(), scenario);
+					assertEquals("Statement is closed", cancelFailureOn(watchdog, retained.get(), SQLException.class), scenario);
+					SQLException closed = assertThrows(SQLException.class, retained.get()::cancel, scenario);
+					assertEquals("Statement is closed", closed.getMessage(), scenario);
+					assertNull(closed.getSQLState(), scenario);
 					assertEquals(EXPIRED, failureMessageOn(watchdog, retained.get()::getQueryTimeout), scenario);
 					assertEquals(1, source.cancellations.get(), scenario);
 				}
@@ -609,10 +613,42 @@ class StatementCallbackGuardTests {
 				watchdog.submit(() -> { statement.cancel(); return null; }).get(5, TimeUnit.SECONDS);
 				return Optional.empty();
 			});
-			assertEquals(EXPIRED, cancelFailureOn(watchdog, retained.get(), IllegalStateException.class));
+			assertEquals("Statement is closed", cancelFailureOn(watchdog, retained.get(), SQLException.class));
 			assertEquals(2, source.cancellations.get());
 		} finally {
 			watchdog.shutdownNow();
+		}
+	}
+
+	@Test
+	void aTimerThatCatchesOnlySQLExceptionCanRunAgainAfterARawCallbackReturns() throws Exception {
+		var source = new CancellingSource(false, new CountDownLatch(0));
+		Database db = Database.with(source, DatabaseType.GENERIC).build();
+		Statement retained = db.useRawConnection(connection -> {
+			try (Statement statement = connection.createStatement()) {
+				return Optional.of(statement);
+			}
+		}).orElseThrow();
+
+		// An unchecked exception terminates the Timer thread and prevents its next task from running.
+		var closeFailure = new AtomicReference<SQLException>();
+		var twoRuns = new CountDownLatch(2);
+		Timer timer = new Timer(true);
+		try {
+			timer.schedule(new TimerTask() {
+				@Override public void run() {
+					try { retained.cancel(); }
+					catch (SQLException closed) { closeFailure.set(closed); }
+					twoRuns.countDown();
+				}
+			}, 0, 10);
+			assertTrue(twoRuns.await(5, TimeUnit.SECONDS), "The watchdog failed to run twice");
+			assertNotNull(closeFailure.get());
+			assertEquals("Statement is closed", closeFailure.get().getMessage());
+			assertNull(closeFailure.get().getSQLState());
+			assertEquals(0, source.cancellations.get());
+		} finally {
+			timer.cancel();
 		}
 	}
 
@@ -663,7 +699,7 @@ class StatementCallbackGuardTests {
 				assertEquals(Optional.empty(), callback.get(5, TimeUnit.SECONDS));
 				cancel.get().get(5, TimeUnit.SECONDS);
 				assertEquals(0, source.closedDuringCancel.get());
-				assertEquals(EXPIRED, cancelFailureOn(watchdog, retained.get(), IllegalStateException.class));
+				assertEquals("Statement is closed", cancelFailureOn(watchdog, retained.get(), SQLException.class));
 				assertEquals(1, source.cancellations.get());
 			} finally {
 				watchdog.shutdownNow();
@@ -687,7 +723,7 @@ class StatementCallbackGuardTests {
 					Statement statement = connection.createStatement();
 					calls.set(watchdog.submit(() -> {
 						while (true) {
-							try { statement.cancel(); } catch (IllegalStateException | SQLException stopped) { return stopped; }
+							try { statement.cancel(); } catch (SQLException stopped) { return stopped; }
 						}
 					}));
 					long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -707,8 +743,7 @@ class StatementCallbackGuardTests {
 				assertTrue(source.cancelsStartedWhileOwnerWaits.get() <= 1, scenario + ": "
 						+ source.cancelsStartedWhileOwnerWaits.get() + " driver cancels started while the callback waited");
 				Throwable stopped = calls.get().get(5, TimeUnit.SECONDS);
-				if (closes) assertEquals("Statement is closed", assertInstanceOf(SQLException.class, stopped).getMessage());
-				else assertEquals(EXPIRED, assertInstanceOf(IllegalStateException.class, stopped).getMessage());
+				assertEquals("Statement is closed", assertInstanceOf(SQLException.class, stopped).getMessage());
 			} finally {
 				watchdog.shutdownNow();
 			}

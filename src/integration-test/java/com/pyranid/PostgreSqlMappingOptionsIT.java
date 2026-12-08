@@ -12,6 +12,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.sql.Array;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 
@@ -56,10 +59,42 @@ class PostgreSqlMappingOptionsIT {
 		}
 	}
 
+	@Test
+	void mappedArrayBindsOnPlainJdbcAndTypedRawConnections() throws SQLException {
+		var source = dataSource();
+		var database = Database.with(source, DatabaseType.POSTGRESQL).build();
+		database.transaction(() -> {
+			Array array = assertInstanceOf(Array.class, database.query("SELECT ARRAY[3, 5, 8]").fetchObject(Object.class).orElseThrow());
+			try (Connection plain = source.getConnection()) {
+				assertEquals(5, readSecondElement(plain, array));
+				assertEquals(5, database.useRawConnection(org.postgresql.jdbc.PgConnection.class,
+						connection -> java.util.Optional.of(readSecondElement(connection, array))).orElseThrow());
+			} finally {
+				array.free();
+			}
+		});
+	}
+
+	private static int readSecondElement(Connection connection, Array array) throws SQLException {
+		try (var statement = connection.prepareStatement("SELECT (?::integer[])[2]")) {
+			statement.setArray(1, array);
+			try (var rows = statement.executeQuery()) {
+				assertTrue(rows.next());
+				return rows.getInt(1);
+			}
+		}
+	}
+
 	private static Database database(boolean cached, boolean strict, boolean detached, long characters) {
-		PGSimpleDataSource source = new PGSimpleDataSource(); source.setUrl(POSTGRES.getJdbcUrl());
-		source.setUser(POSTGRES.getUsername()); source.setPassword(POSTGRES.getPassword());
-		return Database.with(source, DatabaseType.POSTGRESQL).resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached)
+		return Database.with(dataSource(), DatabaseType.POSTGRESQL).resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached)
 				.failOnUnmappedColumns(strict).detachLobValues(detached).maxLobBytes(1L).maxLobCharacters(characters).build()).build();
+	}
+
+	private static PGSimpleDataSource dataSource() {
+		PGSimpleDataSource source = new PGSimpleDataSource();
+		source.setUrl(POSTGRES.getJdbcUrl());
+		source.setUser(POSTGRES.getUsername());
+		source.setPassword(POSTGRES.getPassword());
+		return source;
 	}
 }

@@ -94,7 +94,7 @@ public interface PreparedStatementBinder {
 	 * @return a concrete implementation of this interface
 	 */
 	@NonNull
-	static PreparedStatementBinder withCustomParameterBinders(@NonNull List<CustomParameterBinder> customParameterBinders) {
+	static PreparedStatementBinder withCustomParameterBinders(@NonNull List<? extends @NonNull CustomParameterBinder> customParameterBinders) {
 		requireNonNull(customParameterBinders);
 		return new DefaultPreparedStatementBinder(customParameterBinders);
 	}

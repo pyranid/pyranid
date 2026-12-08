@@ -409,14 +409,28 @@ public final class StatementContext<T> {
 			this.parameterRedactor = database.getParameterRedactor();
 		}
 
+		/**
+		 * Supplies the JDBC parameters, one per list element. The list is copied when built.
+		 *
+		 * @param parameters the parameters in JDBC order, or {@code null} for none
+		 * @return this builder
+		 */
 		@NonNull
-		public Builder parameters(@Nullable List<@Nullable Object> parameters) {
-			this.parameters = parameters;
+		public Builder<T> parameters(@Nullable List<? extends @Nullable Object> parameters) {
+			this.parameters = parameters == null ? null : Collections.unmodifiableList(parameters);
 			return this;
 		}
 
+		/**
+		 * Supplies the JDBC parameters, one per argument. Only {@link #parameters(List)} spreads a collection: a single
+		 * {@code Set} or other non-{@code List} collection passed here is one parameter. To pass a {@code List} as one
+		 * parameter, cast it to {@code Object}. The values are copied when built.
+		 *
+		 * @param parameters the parameters in JDBC order, or {@code null} for none
+		 * @return this builder
+		 */
 		@NonNull
-		public Builder parameters(@Nullable Object @Nullable ... parameters) {
+		public Builder<T> parameters(@Nullable Object @Nullable ... parameters) {
 			this.parameters = parameters == null ? null : Arrays.asList(parameters);
 			return this;
 		}
@@ -433,25 +447,25 @@ public final class StatementContext<T> {
 		 * @since 4.9.0
 		 */
 		@NonNull
-		public Builder parameterNames(@Nullable List<@Nullable String> parameterNames) {
+		public Builder<T> parameterNames(@Nullable List<@Nullable String> parameterNames) {
 			this.parameterNames = parameterNames;
 			return this;
 		}
 
 		@NonNull
-		public Builder resultSetRowType(@Nullable Class<T> resultSetRowType) {
+		public Builder<T> resultSetRowType(@Nullable Class<T> resultSetRowType) {
 			this.resultSetRowType = resultSetRowType;
 			return this;
 		}
 
 		@NonNull
-		Builder batchParameterGroups(boolean batchParameterGroups) {
+		Builder<T> batchParameterGroups(boolean batchParameterGroups) {
 			this.batchParameterGroups = batchParameterGroups;
 			return this;
 		}
 
 		@NonNull
-		Builder spiOverrides(@Nullable SpiOverrides spiOverrides) {
+		Builder<T> spiOverrides(@Nullable SpiOverrides spiOverrides) {
 			this.spiOverrides = spiOverrides;
 			return this;
 		}
@@ -464,7 +478,7 @@ public final class StatementContext<T> {
 		 *                                  number of supplied parameters
 		 */
 		@NonNull
-		public StatementContext build() {
+		public StatementContext<T> build() {
 			return new StatementContext<>(this);
 		}
 	}

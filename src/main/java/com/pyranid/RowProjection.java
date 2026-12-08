@@ -30,21 +30,26 @@ import static java.util.Objects.requireNonNull;
 /** One terminal invocation, cleared even when its diagnostic context outlives the statement. */
 @NotThreadSafe
 final class RowProjection<T> implements AutoCloseable {
-	private @Nullable RowMapper<T> callback;
+	private @Nullable RowMapper<? extends T> callback;
 	private final Map<Class<?>, StatementContext<?>> contexts = new HashMap<>();
 
-	RowProjection(RowMapper<T> callback) {
+	RowProjection(RowMapper<? extends T> callback) {
 		this.callback = requireNonNull(callback);
 	}
 
 	Optional<T> map(StatementContext<T> context, ResultSet rows, StatementExecutor executor) throws SQLException {
 		DefaultRow row = new DefaultRow(this, context, rows, executor);
 		try {
-			Optional<T> value = requireNonNull(this.callback).map(row);
-			return requireNonNull(value, "RowMapper.map returned a null Optional");
+			Optional<? extends T> value = requireNonNull(this.callback).map(row);
+			return narrow(requireNonNull(value, "RowMapper.map returned a null Optional"));
 		} finally {
 			row.invalidate();
 		}
+	}
+
+	@SuppressWarnings("unchecked") // Optional is immutable, so an Optional<? extends T> is safely an Optional<T>.
+	private static <T> Optional<T> narrow(Optional<? extends T> value) {
+		return (Optional<T>) value;
 	}
 
 	@SuppressWarnings("unchecked") // Each Class<S> indexes exactly its StatementContext<S>.

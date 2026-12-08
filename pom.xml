@@ -279,6 +279,15 @@
 									<!-- 4.10 removes these two deprecated members. Drop the exclusions after advancing the baseline. -->
 									<exclude>com.pyranid.ResultSetMapper#DEFAULT_PREFERRED_COLUMN_MAPPER_CACHE_CAPACITY</exclude>
 									<exclude>com.pyranid.ResultSetMapper$Builder#preferredColumnMapperCacheCapacity(java.lang.Integer)</exclude>
+									<!-- 4.10 makes these return Builder<T> and StatementContext<T> instead of raw types (a documented source change). -->
+									<exclude>com.pyranid.StatementContext$Builder#parameters(java.util.List)</exclude>
+									<exclude>com.pyranid.StatementContext$Builder#parameters(java.lang.Object[])</exclude>
+									<exclude>com.pyranid.StatementContext$Builder#parameterNames(java.util.List)</exclude>
+									<exclude>com.pyranid.StatementContext$Builder#resultSetRowType(java.lang.Class)</exclude>
+									<exclude>com.pyranid.StatementContext$Builder#build()</exclude>
+									<!-- 4.10 makes these callbacks return Optional<? extends T> so lambdas may return a subtype's optional (a documented source change). Drop the exclusions after advancing the baseline. -->
+									<exclude>com.pyranid.ReturningTransactionalOperation#perform()</exclude>
+									<exclude>com.pyranid.RawConnectionOperation#perform(java.sql.Connection)</exclude>
 								</excludes>
 							</parameter>
 						</configuration>

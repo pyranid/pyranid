@@ -161,7 +161,7 @@ class SqliteGuardedJdbcIT {
 				else work.run();
 				assertEquals(List.of(1, 2), database.query("SELECT id FROM marks ORDER BY id").fetchList(Integer.class), scenario);
 				Throwable late = RepeatingCancel.failureOnAnotherThread(() -> { retained.get().cancel(); return null; });
-				assertEquals(EXPIRED, assertInstanceOf(IllegalStateException.class, late, scenario).getMessage(), scenario);
+				assertEquals("Statement is closed", assertInstanceOf(SQLException.class, late, scenario).getMessage(), scenario);
 				Throwable lateRead = RepeatingCancel.failureOnAnotherThread(retained.get()::getQueryTimeout);
 				assertEquals(EXPIRED, assertInstanceOf(IllegalStateException.class, lateRead, scenario).getMessage(), scenario);
 			}
@@ -318,7 +318,7 @@ class SqliteGuardedJdbcIT {
 				assertEquals(Optional.of(10_000_000L), outcome.getAttemptedValue(), scenario);
 				cancel.get().get(5, TimeUnit.SECONDS);
 				Throwable late = RepeatingCancel.failureOnAnotherThread(() -> { retained.get().cancel(); return null; });
-				assertEquals(EXPIRED, assertInstanceOf(IllegalStateException.class, late, scenario).getMessage(), scenario);
+				assertEquals("Statement is closed", assertInstanceOf(SQLException.class, late, scenario).getMessage(), scenario);
 			} finally {
 				watchdog.shutdownNow();
 			}

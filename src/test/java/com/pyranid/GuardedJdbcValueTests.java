@@ -117,8 +117,7 @@ class GuardedJdbcValueTests {
 		} finally {
 			scope.release();
 		}
-		assertEquals("Pyranid-managed JDBC handle is no longer valid outside its callback",
-				assertThrows(IllegalStateException.class, reopened::cancel).getMessage());
+		assertEquals("Statement is closed", assertThrows(SQLException.class, reopened::cancel).getMessage());
 		assertEquals(2, cancels.get());
 	}
 
@@ -136,8 +135,7 @@ class GuardedJdbcValueTests {
 			Thread.sleep(10);
 		}
 		assertTrue(collected.refersTo(null), "A retained view kept the driver's statement reachable after its callback returned");
-		assertEquals("Pyranid-managed JDBC handle is no longer valid outside its callback",
-				assertThrows(IllegalStateException.class, retained::cancel).getMessage());
+		assertEquals("Statement is closed", assertThrows(SQLException.class, retained::cancel).getMessage());
 	}
 
 	@Test

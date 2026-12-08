@@ -273,7 +273,7 @@ final class StatementExecutor {
 																	@Nullable Class<T> resultSetRowType,
 																	@Nullable PreparedStatementCustomizer preparedStatementCustomizer,
 																	boolean queryFetchSizeConfigured,
-																	@NonNull Function<Stream<@Nullable T>, R> streamFunction,
+																	@NonNull Function<? super Stream<@Nullable T>, ? extends R> streamFunction,
 																	StatementContext.@Nullable SpiOverrides spiOverrides,
 																	Object @Nullable ... parameters) {
 		requireNonNull(statement);
@@ -294,7 +294,9 @@ final class StatementExecutor {
 			try (Stream<@Nullable T> stream = StreamSupport.stream(Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED), false)
 					.onClose(iterator::closeCursor)) {
 				try {
-					return streamFunction.apply(stream);
+					R result = streamFunction.apply(stream);
+					iterator.refuseNormalReturnAfterRefusedIteration();
+					return result;
 				} catch (Throwable throwable) {
 					iterator.callbackFailed(throwable);
 					if (throwable instanceof RuntimeException runtimeException)
@@ -350,7 +352,7 @@ final class StatementExecutor {
 		requireNonNull(statement);
 
 		ResultHolder<Long> resultHolder = new ResultHolder<>();
-		StatementContext<Void> statementContext = StatementContext.with(statement, this.database)
+		StatementContext<Void> statementContext = StatementContext.<Void>with(statement, this.database)
 				.parameters(parameters)
 				.spiOverrides(spiOverrides)
 				.build();
@@ -742,9 +744,11 @@ final class StatementExecutor {
 		}
 
 		ResultHolder<List<Long>> resultHolder = new ResultHolder<>();
-		StatementContext<List<Long>> statementContext = StatementContext.with(statement, this.database)
-				.parameters((List) parameterGroups)
-				.resultSetRowType(List.class)
+		@SuppressWarnings("unchecked") // A batch produces one List<Long> of update counts; a Class cannot say List<Long>
+		Class<List<Long>> countsType = (Class<List<Long>>) (Class<?>) List.class;
+		StatementContext<List<Long>> statementContext = StatementContext.<List<Long>>with(statement, this.database)
+				.parameters(parameterGroups)
+				.resultSetRowType(countsType)
 				.batchParameterGroups(true)
 				.spiOverrides(spiOverrides)
 				.build();

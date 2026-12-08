@@ -54,7 +54,7 @@ class MetricsLifecycleRegressionTests {
 					new MetricsCollectorDispatcher(null), DatabaseType.GENERIC);
 			StatementConnections connections = new StatementConnections(source, () -> Optional.of(transaction), value -> fail("A transaction owns its connection"),
 					DatabaseType.GENERIC, GenericDialect.INSTANCE);
-			StatementContext<Void> context = StatementContext.with(Statement.of("lazy-timing", "VALUES (1)"), database).build();
+			StatementContext<Void> context = StatementContext.<Void>with(Statement.of("lazy-timing", "VALUES (1)"), database).build();
 			StatementExecution lease = new StatementExecution(context, connections, new MetricsCollectorDispatcher(null), clock::get);
 			DatabaseException failure = assertThrows(DatabaseException.class, () -> lease.acquire("test lazy timing"));
 			assertSame(original, failure.getCause());
@@ -101,7 +101,7 @@ class MetricsLifecycleRegressionTests {
 				case SET_READ_ONLY -> "setReadOnly";
 				case SET_AUTOCOMMIT_FALSE -> "setAutoCommit";
 				case SET_ISOLATION -> "setTransactionIsolation";
-				case INSTALL_SQLITE_ROLLBACK_LISTENER -> null; // Requires the Xerial driver in SqliteRollbackMonitorIT.
+				case INSTALL_SQLITE_ROLLBACK_LISTENER, CHECK_SQLITE_TRANSACTION -> null; // Requires the Xerial driver in SqlitePooledConnectionIT.
 			};
 			if (selected == null) continue;
 			for (Throwable original : List.of(new SQLException("begin SQL failure", "HY000"),

@@ -31,6 +31,27 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class CleanupIdentityTests {
 	@Test
+	void cleanupFailuresAreRecordedOncePerInstance() {
+		// Value equality must neither merge distinct failures nor run application code, which can throw, during cleanup.
+		class ValueFailure extends RuntimeException {
+			ValueFailure(String message) { super(message); }
+			@Override public boolean equals(Object other) { return ((ValueFailure) other).getMessage().equals(getMessage()); }
+			@Override public int hashCode() { return getMessage().hashCode(); }
+		}
+		RuntimeException primary = new IllegalStateException("primary");
+		RuntimeException unrelated = new RuntimeException("unrelated");
+		primary.addSuppressed(unrelated);
+		ValueFailure first = new ValueFailure("connection reset");
+		ValueFailure second = new ValueFailure("connection reset");
+		assertSame(primary, Database.appendCleanupFailure(primary, first));
+		assertSame(primary, Database.appendCleanupFailure(primary, second));
+		assertSame(primary, Database.appendCleanupFailure(primary, first));
+		assertSame(primary, Database.appendCleanupFailure(primary, primary));
+		assertArrayEquals(new Throwable[]{unrelated, first, second}, primary.getSuppressed());
+		assertSame(first, Database.appendCleanupFailure(null, first));
+	}
+
+	@Test
 	void repeatedArrayCleanupFailureDoesNotSkipLaterFrees() {
 		Fixture fixture = new Fixture();
 		RuntimeException thrown = assertThrows(RuntimeException.class, () -> fixture.query().execute());
