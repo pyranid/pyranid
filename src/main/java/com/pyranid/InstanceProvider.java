@@ -20,10 +20,7 @@ import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
 import javax.annotation.concurrent.ThreadSafe;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
-import java.util.Arrays;
-import java.util.List;
 
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -86,21 +83,10 @@ public interface InstanceProvider {
 		requireNonNull(recordType);
 
 		try {
-			// Find the canonical constructor for the record.
-			// Hat tip to https://stackoverflow.com/a/67127067
-			Class<?>[] componentTypes = Arrays.stream(recordType.getRecordComponents())
-					.map(rc -> rc.getType())
-					.toArray(Class<?>[]::new);
-
-			Constructor<T> constructor = recordType.getDeclaredConstructor(componentTypes);
-			return constructor.newInstance(initargs);
-		} catch (NoSuchMethodException | InstantiationException | IllegalAccessException |
+			return recordType.cast(RecordConstructors.CANONICAL.get(recordType).newInstance(initargs));
+		} catch (InstantiationException | IllegalAccessException |
 						 IllegalArgumentException | InvocationTargetException e) {
-			List<String> components = Arrays.stream(recordType.getRecordComponents())
-					.map(component -> component.getName() + ":" + component.getType().getTypeName())
-					.toList();
-			throw DatabaseException.wrapSafely(String.format("Unable to instantiate Record type %s with components %s",
-					recordType.getName(), components), e, DatabaseDialect.forExceptionCause(e));
+			throw RecordConstructors.instantiationFailure(recordType, e);
 		}
 	}
 }

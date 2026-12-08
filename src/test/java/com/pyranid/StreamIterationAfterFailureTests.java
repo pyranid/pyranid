@@ -236,6 +236,38 @@ class StreamIterationAfterFailureTests {
 	}
 
 	@Test
+	void iteratorCanDeliverAPrefetchedRowAfterCloseUntilItNeedsToAdvanceTheCursor() {
+		for (boolean advanceAgain : new boolean[]{false, true}) {
+			var fixture = new Fixture(DatabaseType.GENERIC);
+			var outcome = fixture.database.transactionWithOutcome(() -> {
+				fixture.database.query(STREAMED).fetchStream(Integer.class, stream -> {
+					Iterator<Integer> rows = stream.iterator();
+					assertTrue(rows.hasNext());
+					stream.close();
+					assertTrue(fixture.resultClosed);
+					assertTrue(rows.hasNext());
+					int row = rows.next();
+					assertEquals(1, row);
+					assertEquals(1, fixture.nextCalls);
+					fixture.database.query("INSERT INTO processed VALUES (:id)").bind("id", row).execute();
+					if (advanceAgain)
+						assertEquals("Stream is closed", assertThrows(IllegalStateException.class, rows::hasNext).getMessage());
+					return null;
+				});
+			});
+			if (advanceAgain) {
+				assertEquals(TransactionResult.ROLLED_BACK, outcome.getResult());
+				var failure = assertInstanceOf(IllegalStateException.class, outcome.getFailure().orElseThrow());
+				assertEquals("Stream callback returned normally after iterating a closed stream", failure.getMessage());
+				assertEquals(List.of(), fixture.processed());
+			} else {
+				assertEquals(TransactionResult.COMMITTED, outcome.getResult());
+				assertEquals(List.of(1), fixture.processed());
+			}
+		}
+	}
+
+	@Test
 	void callbackThatClosesTheStreamAndLeavesTheLoopReturnsNormally() {
 		for (var type : TYPES) {
 			var fixture = new Fixture(type);

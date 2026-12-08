@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Wrapper;
 import java.util.HashMap;
 import java.util.List;
@@ -162,6 +163,88 @@ class GuardedJdbcValueTests {
 			assertEquals(1, cancels.get());
 			reused.close();
 			assertEquals(2, closes.get());
+		} finally {
+			scope.release();
+		}
+	}
+
+	@Test
+	void aFailedRawStatementCloseRemainsVisibleToItsAliasesAndTryWithResources() throws SQLException {
+		var driverFailure = new SQLException("could not finish close", "08006", 17);
+		var closes = new java.util.concurrent.atomic.AtomicInteger();
+		var statement = stub(Statement.class, (proxy, method, args) -> switch (method.getName()) {
+			case "close" -> {
+				if (closes.incrementAndGet() == 1) throw driverFailure;
+				yield null;
+			}
+			case "isClosed" -> closes.get() > 1;
+			default -> throw new AssertionError(method);
+		});
+		var connection = stub(Connection.class, (proxy, method, args) -> {
+			if (method.getName().equals("createStatement")) return statement;
+			throw new AssertionError(method);
+		});
+		var scope = new PyranidRawConnection(connection, null, null, true);
+		try {
+			var first = scope.createStatement();
+			var rows = scope.guard(java.sql.ResultSet.class, stub(java.sql.ResultSet.class, (proxy, method, args) -> {
+				if (method.getName().equals("getStatement")) return statement;
+				throw new AssertionError(method);
+			}));
+			var sibling = rows.getStatement();
+			SQLException thrown = assertThrows(SQLException.class, () -> {
+				try (first) { first.close(); }
+			});
+			assertSame(driverFailure, thrown);
+			assertEquals(1, thrown.getSuppressed().length);
+			assertSame(thrown, thrown.getSuppressed()[0].getCause());
+			assertFalse(first.isClosed());
+			for (Statement alias : List.of(first, sibling, rows.getStatement())) {
+				SQLException repeated = assertThrows(SQLException.class, alias::close);
+				assertSame(driverFailure, repeated.getCause());
+				assertEquals("Statement is closed", assertThrows(SQLException.class, alias::cancel).getMessage());
+			}
+			assertEquals(1, closes.get());
+			// A later factory call may check the same driver object out again. Only its new view may close it.
+			try (var reused = scope.createStatement()) {
+				assertSame(driverFailure, assertThrows(SQLException.class, sibling::close).getCause());
+				assertFalse(reused.isClosed());
+			}
+			assertEquals(2, closes.get());
+		} finally {
+			scope.release();
+		}
+	}
+
+	@Test
+	void aCursorRetainsTheFailedCloseWhenTheOriginalStatementViewIsCollected() throws Exception {
+		var driverFailure = new SQLException("close failed") {
+			@Override public String getSQLState() { throw new AssertionError("Unexpected driver diagnostic lookup"); }
+			@Override public int getErrorCode() { throw new AssertionError("Unexpected driver diagnostic lookup"); }
+		};
+		var closes = new java.util.concurrent.atomic.AtomicInteger();
+		var statement = stub(Statement.class, (proxy, method, args) -> {
+			if (!method.getName().equals("close")) throw new AssertionError(method);
+			closes.incrementAndGet();
+			throw driverFailure;
+		});
+		var scope = new PyranidRawConnection(connectionWithTypeMap(Map.of()), null, null, true);
+		try {
+			var cursor = scope.guard(java.sql.ResultSet.class, stub(java.sql.ResultSet.class, (proxy, method, args) -> {
+				if (method.getName().equals("getStatement")) return statement;
+				throw new AssertionError(method);
+			}));
+			Statement view = cursor.getStatement();
+			var collected = new java.lang.ref.WeakReference<>(view);
+			assertSame(driverFailure, assertThrows(SQLException.class, view::close));
+			view = null;
+			for (int attempt = 0; attempt < 100 && !collected.refersTo(null); attempt++) {
+				System.gc();
+				Thread.sleep(10);
+			}
+			assertTrue(collected.refersTo(null));
+			assertSame(driverFailure, assertThrows(SQLException.class, cursor.getStatement()::close).getCause());
+			assertEquals(1, closes.get());
 		} finally {
 			scope.release();
 		}

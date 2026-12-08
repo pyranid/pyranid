@@ -1196,6 +1196,8 @@ public final class Database {
 	 * statement for other work. Call {@code close()} on it first. While a cancel is in progress, the callback's
 	 * {@code close()} of any statement created from this handle, and its return, wait for the driver to finish it, however
 	 * long the driver takes. So no cancel reaches the driver after the callback has closed that statement or returned.
+	 * If the driver's {@code close()} throws, a later {@code close()} on the same view reports the earlier failure.
+	 * The driver may already have recycled the statement by then.
 	 * <p>
 	 * What a cancel stops is up to the driver. SQLite's driver interrupts whatever the connection is running, and the
 	 * interrupt stays pending while any statement on the connection is active, such as one the callback left open or a

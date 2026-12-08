@@ -19,6 +19,7 @@ package com.pyranid;
 import org.jspecify.annotations.Nullable;
 
 import java.sql.Array;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.function.Supplier;
@@ -48,6 +49,14 @@ final class JdbcCallbackContext {
 	static <T> Guard<T> guard(Class<T> type, T jdbc) {
 		StatementExecution execution = CURRENT.get();
 		return execution == null ? new Guard<>(jdbc, null, null) : execution.guard(type, jdbc);
+	}
+
+	static Guard<PreparedStatement> guardBinder(StatementContext<?> context, PreparedStatement statement) {
+		var guard = guard(PreparedStatement.class, statement);
+		// A public binder can also be invoked directly, even from inside another managed callback.
+		if (guard.handle != null)
+			guard.handle.manageBindingResources(context, statement, ParameterBindingContext.current(context, statement) != null);
+		return guard;
 	}
 
 	static <T> T delegate(Class<T> type, T jdbc) {

@@ -138,9 +138,11 @@ public final class Transaction {
 	// transaction open, so cleanup must reset the connection.
 	private boolean sqliteResetRequired;
 	// Guarded by connectionLock. Under Xerial's explicit_readonly, a statement in a read-only transaction sets PRAGMA
-	// query_only, which Xerial clears only when it upgrades a DEFERRED transaction. Set from a successful begin until this
-	// transaction has turned it off.
+	// query_only, which Xerial clears only when it upgrades a DEFERRED transaction. Track it before changing the JDBC
+	// read-only setting so cleanup also handles a partially successful setter.
 	private boolean sqliteQueryOnlyMayBeSet;
+	// The pool already had query_only enabled. Restore it after Xerial's completion and JDBC read-only restoration.
+	private boolean restoreSqliteQueryOnly;
 	@Nullable
 	private Throwable metadataProtectionFailure;
 	private boolean completionValidationRequired;
@@ -925,7 +927,7 @@ public final class Transaction {
 
 	/**
 	 * Under Xerial's {@code explicit_readonly}, a read-only connection makes Xerial turn on SQLite's {@code query_only} at
-	 * the transaction's first statement, and it stays on: see {@link SqliteTransactionReset#clearQueryOnly(Connection)}.
+	 * the transaction's first statement, and it stays on: see {@link SqliteTransactionReset#setQueryOnly(Connection, boolean)}.
 	 * Xerial's {@code commit()} and {@code rollback()} then fail to begin the next transaction under an {@code IMMEDIATE} or
 	 * {@code EXCLUSIVE} {@code transaction_mode}, after completing this one, so turn it off first. It is turned off before
 	 * the completion, not after, because nothing then runs before the completion's own statement. If this fails, the
@@ -934,7 +936,7 @@ public final class Transaction {
 	private void clearSqliteQueryOnlyIfSet() {
 		if (!this.sqliteQueryOnlyMayBeSet) return;
 		try {
-			SqliteTransactionReset.clearQueryOnly(requireNonNull(this.connection));
+			SqliteTransactionReset.setQueryOnly(requireNonNull(this.connection), false);
 			this.sqliteQueryOnlyMayBeSet = false;
 		} catch (SQLException | RuntimeException e) {
 			LOGGER.fine("Unable to turn off SQLite's query_only setting before completion; cleanup tries again");
@@ -1156,9 +1158,23 @@ public final class Transaction {
 
 			Boolean desiredReadOnly = getTransactionOptions().getReadOnly().orElse(null);
 
+			// Snapshot the engine flag before even setReadOnly: a wrapper may apply the setting immediately. Xerial
+			// instead sets query_only at the first JDBC statement in a read-only transaction under explicit_readonly.
+			if (this.sqliteRollbackMonitor != null
+					&& Boolean.TRUE.equals(desiredReadOnly != null ? desiredReadOnly : this.initialReadOnly)) {
+				try {
+					this.restoreSqliteQueryOnly = SqliteTransactionReset.readQueryOnly(this.connection, this.initialAutoCommit);
+					this.sqliteQueryOnlyMayBeSet = true;
+				} catch (SQLException e) {
+					throw databaseException("Unable to determine SQLite's initial query_only setting", e);
+				}
+			}
+
 			if (desiredReadOnly != null && !desiredReadOnly.equals(this.initialReadOnly)) {
 				phase = MetricsCollector.PhysicalTransactionBeginFailurePhase.SET_READ_ONLY;
 				try {
+					// A SQLite wrapper can apply both read-only settings before reporting a failure.
+					if (this.sqliteQueryOnlyMayBeSet) this.readOnlyWasChanged.set(true);
 					this.connection.setReadOnly(desiredReadOnly);
 					this.readOnlyWasChanged.set(true);
 				} catch (SQLException e) {
@@ -1195,13 +1211,6 @@ public final class Transaction {
 					}
 				}
 			}
-
-			// Under explicit_readonly, Xerial turns on SQLite's query_only at the transaction's first statement while the
-			// connection is read-only, whoever made it so, and leaves it on. Without explicit_readonly, Xerial reports a
-			// connection read-only only if it was opened so, and then query_only changes nothing.
-			if (this.sqliteRollbackMonitor != null
-					&& Boolean.TRUE.equals(desiredReadOnly != null ? desiredReadOnly : this.initialReadOnly))
-				this.sqliteQueryOnlyMayBeSet = true;
 
 			this.physicalTransactionBeginState = PhysicalTransactionBeginState.READY;
 			getMetricsCollectorDispatcher().didBeginPhysicalTransaction(this, getTransactionIsolation(), getDatabaseType());
@@ -1305,7 +1314,7 @@ public final class Transaction {
 			// transaction, and a failure there is only logged. Xerial refuses the read-only setting while it is on.
 			if (this.sqliteQueryOnlyMayBeSet) {
 				try {
-					SqliteTransactionReset.clearQueryOnly(this.connection);
+					SqliteTransactionReset.setQueryOnly(this.connection, false);
 					this.sqliteQueryOnlyMayBeSet = false;
 				} catch (SQLException e) {
 					if (restore) this.readOnlyWasChanged.set(false);
@@ -1321,6 +1330,14 @@ public final class Transaction {
 					throw databaseException("Unable to restore original read-only setting", e);
 				} finally {
 					this.readOnlyWasChanged.set(false);
+				}
+			}
+			if (this.restoreSqliteQueryOnly) {
+				try {
+					SqliteTransactionReset.setQueryOnly(this.connection, true);
+					this.restoreSqliteQueryOnly = false;
+				} catch (SQLException e) {
+					throw databaseException("Unable to restore SQLite's original query_only setting", e);
 				}
 			}
 		} finally {

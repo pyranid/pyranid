@@ -222,6 +222,16 @@ final class GuardedJdbcValue implements InvocationHandler {
 		return Proxy.getInvocationHandler(value) instanceof GuardedJdbcValue guard ? guard : null;
 	}
 
+	static boolean registerBuiltInArrayCleanup(Array array, StatementContext<?> context) {
+		GuardedJdbcValue view = handler(array);
+		while (view != null && view.scope != null) {
+			if (view.scope.registerBuiltInArrayCleanup(view, context)) return true;
+			// A nested binding callback can wrap an enclosing callback's array.
+			view = handler(view.target());
+		}
+		return false;
+	}
+
 	/** Describes a mapping mismatch without exposing a driver object or depending on a callback still being active. */
 	static String describeValueType(Object value) {
 		GuardedJdbcValue guard = handler(value);
@@ -465,6 +475,10 @@ final class GuardedJdbcValue implements InvocationHandler {
 		if (target instanceof Connection || target instanceof Statement || target instanceof ResultSet
 				|| target instanceof DatabaseMetaData || target instanceof ParameterMetaData || target instanceof ResultSetMetaData)
 			throw new IllegalStateException("Cannot bind a JDBC connection, cursor, statement, or metadata handle");
+		// A caller-provided statement may forward the argument to a managed statement, which can perform the
+		// conversion itself. Keep mapped values public until then. For a view made by the delegated callback
+		// itself, target is exactly the representation that the caller's statement or connection supplied.
+		if (guard.scope == null && scope != null && scope.delegatesBinding()) return value;
 		return target;
 	}
 
@@ -504,6 +518,8 @@ final class GuardedJdbcValue implements InvocationHandler {
 			return null;
 		}
 		if (this.scope != null) this.scope.assertUsable();
+		if (this.scope != null && name.equals("free") && method.getParameterCount() == 0 && this.scope.freeBindingResource(target()))
+			return null;
 		if (this.scope == null && this.viewType == Array.class && name.equals("getResultSet"))
 			throw new SQLException("Mapped JDBC arrays do not expose driver cursors");
 		if (name.equals("isWrapperFor") || name.equals("unwrap")) {
@@ -544,10 +560,11 @@ final class GuardedJdbcValue implements InvocationHandler {
 				}
 			}
 		}
-		// JDBC: closing a closed statement has no effect. The driver may have given the native statement to other work.
 		if (this.cancellation instanceof PyranidRawConnection.CrossThreadCancel crossThread && name.equals("close")
-				&& method.getParameterCount() == 0 && !requireNonNull(this.scope).closing(crossThread))
+				&& method.getParameterCount() == 0) {
+			requireNonNull(this.scope).closeStatement(crossThread, method);
 			return null;
+		}
 		Object value;
 		if (this.scope != null) {
 			boolean mapsValue = name.equals("getObject") || name.equals("getArray") || name.equals("getAttributes")

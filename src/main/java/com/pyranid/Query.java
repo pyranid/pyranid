@@ -316,13 +316,16 @@ public interface Query {
 	 * The stream must be consumed within the scope of the transaction or connection that created it.
 	 * If the stream participates in a Pyranid transaction, it must also be closed by the thread that opened it.
 	 * <p>
-	 * Only the end of the result ends the stream. When fetching or mapping a row fails, or closing the cursor after the
-	 * last row fails, Pyranid closes the stream and throws that failure. The next {@code hasNext()} or {@code next()} on
-	 * the stream's iterator then throws {@link IllegalStateException} with the failure as its cause, rather than reporting
-	 * that no rows are left, as does the first call after the stream was closed before {@code hasNext()} reported its end.
-	 * After that, the iterator reports no more rows, and if {@code streamFunction} returns normally, this method throws
-	 * {@link IllegalStateException} with the failure, if any, as its cause. Once {@code hasNext()} has returned
-	 * {@code false}, it keeps returning {@code false}.
+	 * When fetching or mapping a row fails, or closing the cursor after the last row fails, Pyranid closes the stream
+	 * and throws that failure. The iterator's next attempt to advance the cursor throws {@link IllegalStateException}
+	 * with the failure as its cause.
+	 * <p>
+	 * If you close the stream before the iterator reports the end, the next attempt to advance the cursor throws
+	 * {@link IllegalStateException} ("Stream is closed"). A row already buffered by {@code hasNext()} remains available
+	 * through {@code next()}. A callback that consumes that row and stops may return normally.
+	 * After either {@link IllegalStateException}, the iterator reports no more rows. If {@code streamFunction} catches
+	 * that exception and returns normally, this method throws {@link IllegalStateException} with the original failure,
+	 * if any, as its cause. Once {@code hasNext()} has returned {@code false}, it keeps returning {@code false}.
 	 * <p>
 	 * PostgreSQL streams default to a fetch size of 256 inside and outside Pyranid transactions. Outside a transaction,
 	 * Pyranid temporarily disables autocommit to enable cursor fetching. MariaDB uses forward-only/read-only statements

@@ -27,6 +27,8 @@ import java.sql.SQLException;
  *
  * During a Pyranid query, both value and typed-null callbacks receive guarded JDBC statements.
  * Consume JDBC objects reached through the statement within the callback, on its thread.
+ * Leave bound temporary values created through the statement's connection open for execution.
+ * Pyranid frees them after the statement or batch chunk finishes, as described in {@link PreparedStatementBinder}.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  * @since 3.0.0

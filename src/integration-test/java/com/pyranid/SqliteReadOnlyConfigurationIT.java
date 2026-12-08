@@ -77,7 +77,8 @@ class SqliteReadOnlyConfigurationIT {
 					Connection connection = source.getConnection();
 					return Proxy.newProxyInstance(SqliteReadOnlyConfigurationIT.class.getClassLoader(), new Class<?>[]{Connection.class},
 							(borrowed, operation, parameters) -> {
-								if (operation.getName().equals("prepareStatement")) preparations.incrementAndGet();
+								if (operation.getName().equals("prepareStatement") && ((String) parameters[0]).startsWith("SELECT "))
+									preparations.incrementAndGet();
 								try { return operation.invoke(connection, parameters); }
 								catch (InvocationTargetException failure) { throw failure.getCause(); }
 							});

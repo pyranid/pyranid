@@ -1038,7 +1038,7 @@ final class StatementExecutor {
 						((DefaultPreparedStatementBinder) preparedStatementBinder).bindParameter(statementContext, preparedStatement, parameterIndex, parameter,
 								parameterSqlTypeResolver);
 					} else {
-						try (var callback = JdbcCallbackContext.guard(PreparedStatement.class, preparedStatement)) {
+						try (var callback = JdbcCallbackContext.guardBinder(statementContext, preparedStatement)) {
 							preparedStatementBinder.bindParameter(statementContext, callback.jdbc(), parameterIndex, parameter);
 						}
 					}

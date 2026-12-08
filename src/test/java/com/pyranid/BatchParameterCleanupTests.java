@@ -25,19 +25,24 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.Array;
+import java.sql.Clob;
 import java.sql.Connection;
+import java.sql.NClob;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTransactionRollbackException;
+import java.sql.SQLXML;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -286,6 +291,241 @@ class BatchParameterCleanupTests {
 			assertEquals(0, fixture.rollbacks.get());
 			fixture.assertResourcesReleased(2, 1);
 		}
+	}
+
+	@Test
+	void binderCreatedArraysAreFreedAfterEveryChunk() {
+		Fixture fixture = new Fixture((connection, reset) -> {});
+		PreparedStatementBinder binder = new PreparedStatementBinder() {
+			@Override public <T> void bindParameter(StatementContext<T> context, PreparedStatement statement,
+					Integer index, Object value) throws SQLException {
+				if (index == 1) {
+					assertEquals(fixture.executions.get(), fixture.arraysFreed.get());
+					statement.setInt(index, (Integer) value);
+				} else {
+					Array array = statement.getConnection().createArrayOf("INTEGER", new Object[]{value});
+					statement.setArray(index, array);
+				}
+			}
+		};
+		List<Long> counts = fixture.database.query("INSERT INTO batch_work VALUES (:id, :values)")
+				.preparedStatementBinder(binder).batchChunkSize(1)
+				.executeBatch(List.of(Map.of("id", 1, "values", 3), Map.of("id", 2, "values", 4)));
+		assertEquals(List.of(1L, 1L), counts);
+		fixture.assertResourcesReleased(2, 1);
+	}
+
+	@Test
+	void failingBinderReleasesAbandonedArraysWithoutFreeingAnExplicitlyFreedArrayAgain() {
+		SQLException failure = new SQLException("bind failed");
+		SQLException cleanup = new SQLException("deferred free failed");
+		Fixture fixture = new Fixture((connection, reset) -> {}, cleanup);
+		PreparedStatementBinder binder = PreparedStatementBinder.withCustomParameterBinders(List.of(new CustomParameterBinder() {
+			@Override public Boolean appliesTo(TargetType type) { return true; }
+			@Override public BindingResult bind(StatementContext<?> context, PreparedStatement statement,
+					Integer index, Object value) throws SQLException {
+				Connection connection = statement.getConnection();
+				connection.createArrayOf("INTEGER", new Object[]{1});
+				Array discarded = connection.createArrayOf("INTEGER", new Object[]{2});
+				discarded.free();
+				discarded.free();
+				throw failure;
+			}
+		}));
+		DatabaseException thrown = assertThrows(DatabaseException.class, () ->
+				fixture.database.query("INSERT INTO batch_work(id) VALUES (:id)")
+						.preparedStatementBinder(binder).bind("id", 1).execute());
+		assertSame(failure, thrown.getCause());
+		assertArrayEquals(new Throwable[]{cleanup}, thrown.getSuppressed());
+		fixture.assertResourcesReleased(2, 1);
+	}
+
+	@Test
+	void caughtExplicitFreeFailureIsRetriedAndCanStillFailCleanup() {
+		SQLException failure = new SQLException("free failed");
+		Fixture fixture = new Fixture((connection, reset) -> {}, failure);
+		PreparedStatementBinder binder = new PreparedStatementBinder() {
+			@Override public <T> void bindParameter(StatementContext<T> context, PreparedStatement statement,
+					Integer index, Object value) throws SQLException {
+				Array resource = statement.getConnection().createArrayOf("INTEGER", new Object[]{value});
+				assertSame(failure, assertThrows(SQLException.class, resource::free));
+				statement.setInt(index, (Integer) value);
+			}
+		};
+		RuntimeException cleanup = assertThrows(RuntimeException.class, () ->
+				fixture.database.query("INSERT INTO batch_work(id) VALUES (:id)")
+						.preparedStatementBinder(binder).bind("id", 1).execute());
+		assertSame(failure, cleanup.getCause());
+		assertEquals(1, fixture.arraysCreated.get());
+		assertEquals(2, fixture.arraysFreed.get());
+	}
+
+	@Test
+	void delegatingBinderLeavesBuiltInArraysWithASingleCleanupOwner() {
+		Fixture fixture = new Fixture((connection, reset) -> {});
+		assertEquals(1L, fixture.database.query("INSERT INTO batch_work VALUES (1, :values)")
+				.preparedStatementBinder(forwardingBinder(PreparedStatementBinder.withDefaultConfiguration()))
+				.bind("values", Parameters.sqlArrayOf("INTEGER", List.of(3))).execute());
+		fixture.assertResourcesReleased(1, 1);
+	}
+
+	@Test
+	void nestedCustomBinderCreatesResourcesThroughTheForwardedStatementsConnection() {
+		Fixture fixture = new Fixture((connection, reset) -> {});
+		assertEquals(1L, fixture.database.query("INSERT INTO batch_work VALUES (1, :values)")
+				.preparedStatementBinder(forwardingBinder(creatingArrayBinder())).bind("values", 3).execute());
+		fixture.assertResourcesReleased(1, 1);
+	}
+
+	@Test
+	void directBindingOfASeparateStatementKeepsTheCallersResourceOwnership() throws SQLException {
+		Fixture managed = new Fixture((connection, reset) -> {}), caller = new Fixture((connection, reset) -> {});
+		try (Connection connection = caller.database.getDataSource().getConnection();
+				PreparedStatement separate = connection.prepareStatement("INSERT INTO batch_work VALUES (1, ?)")) {
+			var callerArray = new AtomicReference<Array>();
+			PreparedStatement observed = proxy(PreparedStatement.class, (method, args) -> {
+				if (method.getName().equals("setArray")) callerArray.set((Array) args[1]);
+				return invoke(separate, method, args);
+			});
+			PreparedStatementBinder binder = new PreparedStatementBinder() {
+				@Override public <T> void bindParameter(StatementContext<T> context, PreparedStatement statement,
+						Integer index, Object value) throws SQLException {
+					creatingArrayBinder().bindParameter(context, observed, 1, value);
+					statement.setInt(index, (Integer) value);
+				}
+			};
+			managed.database.query("INSERT INTO batch_work(id) VALUES (:id)").preparedStatementBinder(binder).bind("id", 1).execute();
+			assertEquals(0, managed.arraysCreated.get());
+			assertEquals(1, caller.arraysCreated.get());
+			assertEquals(0, caller.arraysFreed.get());
+			try {
+				assertEquals(1, separate.executeUpdate());
+			} finally {
+				callerArray.get().free();
+			}
+			assertEquals(1, caller.arraysFreed.get());
+		}
+	}
+
+	@Test
+	void forwardingDecoratorReceivesMappedAndNestedValuesThroughTheirStandardJdbcViews() throws SQLException {
+		Fixture fixture = new Fixture((connection, reset) -> {});
+		Database db = fixture.inspectionDatabase;
+		Array mapped = (Array) db.query("VALUES (ARRAY[2, 3])").fetchObject(Object.class).orElseThrow();
+		var nestedRead = new AtomicReference<Array>();
+		var observedCalls = new ArrayList<String>();
+		var delegate = PreparedStatementBinder.withCustomParameterBinders(List.of(new CustomParameterBinder() {
+			@Override public Boolean appliesTo(TargetType type) { return true; }
+			@Override public BindingResult bind(StatementContext<?> context, PreparedStatement statement,
+					Integer index, Object value) throws SQLException {
+				Connection connection = statement.getConnection();
+				connection.createArrayOf("INTEGER", new Object[]{value});
+				assertThrows(SQLFeatureNotSupportedException.class, () -> connection.createStruct("item", new Object[]{value}));
+				statement.setArray(index, (Array) value);
+				try (var query = connection.createStatement(); var rows = query.executeQuery("VALUES (ARRAY[5, 6, 7])")) {
+					assertTrue(rows.next());
+					statement.setArray(index, rows.getArray(1));
+				}
+				return BindingResult.handled();
+			}
+		}));
+		PreparedStatementBinder decorator = new PreparedStatementBinder() {
+			@Override public <T> void bindParameter(StatementContext<T> context, PreparedStatement statement,
+					Integer index, Object value) throws SQLException {
+				Connection source = statement.getConnection();
+				Connection factories = proxy(Connection.class, (method, args) -> {
+					if (method.getName().equals("createArrayOf") || method.getName().equals("createStruct")) {
+						assertSame(mapped, ((Object[]) args[1])[0]);
+						observedCalls.add(method.getName());
+						if (method.getName().equals("createStruct")) throw new SQLFeatureNotSupportedException();
+						return source.createArrayOf("INTEGER", (Object[]) mapped.getArray());
+					}
+					return invoke(source, method, args);
+				});
+				PreparedStatement forwarding = proxy(PreparedStatement.class, (method, args) -> {
+					if (method.getName().equals("getConnection")) return factories;
+					if (method.getName().equals("setArray")) {
+						if (observedCalls.size() == 2) assertSame(mapped, args[1]);
+						else nestedRead.set((Array) args[1]);
+						observedCalls.add("setArray");
+					}
+					return invoke(statement, method, args);
+				});
+				delegate.bindParameter(context, forwarding, index, value);
+			}
+		};
+		try {
+			assertEquals(1L, db.query("INSERT INTO batch_work VALUES (1, :values)").preparedStatementBinder(decorator)
+					.bind("values", mapped).execute());
+			assertEquals(List.of("createArrayOf", "createStruct", "setArray", "setArray"), observedCalls);
+			assertThrows(IllegalStateException.class, nestedRead.get()::getArray);
+			assertEquals(3, db.query("SELECT CARDINALITY(values_array) FROM batch_work").fetchObject(Integer.class).orElseThrow());
+		} finally {
+			mapped.free();
+		}
+	}
+
+	private static PreparedStatementBinder creatingArrayBinder() {
+		return PreparedStatementBinder.withCustomParameterBinders(List.of(new CustomParameterBinder() {
+			@Override public Boolean appliesTo(TargetType type) { return true; }
+			@Override public BindingResult bind(StatementContext<?> context, PreparedStatement statement,
+					Integer index, Object value) throws SQLException {
+				Array array = statement.getConnection().createArrayOf("INTEGER", new Object[]{value});
+				statement.setArray(index, array);
+				return BindingResult.handled();
+			}
+		}));
+	}
+
+	private static PreparedStatementBinder forwardingBinder(PreparedStatementBinder delegate) {
+		return new PreparedStatementBinder() {
+			@Override public <T> void bindParameter(StatementContext<T> context, PreparedStatement statement,
+					Integer index, Object value) throws SQLException {
+				// Applications wrap the provided statement, for example to instrument parameter metadata.
+				PreparedStatement forwarding = proxy(PreparedStatement.class, (method, args) -> invoke(statement, method, args));
+				delegate.bindParameter(context, forwarding, index, value);
+			}
+		};
+	}
+
+	@Test
+	void typedNullBinderOwnsItsCreatedClobsAndSqlXml() {
+		Fixture fixture = new Fixture((connection, reset) -> {});
+		DataSource source = fixture.database.getDataSource();
+		List<Class<?>> frees = new ArrayList<>();
+		DataSource observed = proxy(DataSource.class, (method, args) -> {
+			Object result = invoke(source, method, args);
+			if (!(result instanceof Connection connection)) return result;
+			return proxy(Connection.class, (factory, parameters) -> {
+				Class<?> type = factory.getReturnType();
+				if (type == Clob.class || type == NClob.class || type == SQLXML.class)
+					return proxy(type, (call, values) -> {
+						assertEquals("free", call.getName());
+						frees.add(type);
+						return null;
+					});
+				return invoke(connection, factory, parameters);
+			});
+		});
+		var binder = PreparedStatementBinder.withCustomParameterBinders(List.of(new CustomParameterBinder() {
+			@Override public Boolean appliesTo(TargetType type) { return true; }
+			@Override public BindingResult bind(StatementContext<?> context, PreparedStatement statement,
+					Integer index, Object value) { throw new AssertionError("expected typed null"); }
+			@Override public BindingResult bindNull(StatementContext<?> context, PreparedStatement statement, Integer index,
+					TargetType target, Integer sqlType) throws SQLException {
+				Connection connection = statement.getConnection();
+				connection.createClob();
+				connection.createNClob();
+				connection.createSQLXML();
+				assertTrue(frees.isEmpty());
+				statement.setInt(index, 1);
+				return BindingResult.handled();
+			}
+		}));
+		Database db = Database.with(observed, DatabaseType.GENERIC).build();
+		db.query("INSERT INTO batch_work(id) VALUES (:id)").preparedStatementBinder(binder)
+				.bind("id", Parameters.listOf(Integer.class, null)).execute();
+		assertEquals(List.of(Clob.class, NClob.class, SQLXML.class), frees);
 	}
 
 	private static final class Fixture {

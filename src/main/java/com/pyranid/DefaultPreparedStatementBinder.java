@@ -539,8 +539,11 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 																	 @NonNull List<Array> arrays) {
 		requireNonNull(statementContext);
 		requireNonNull(arrays);
-		for (int i = arrays.size() - 1; i >= 0; i--)
-			statementContext.addCleanupOperation(arrays.get(i)::free);
+		for (int i = arrays.size() - 1; i >= 0; i--) {
+			Array array = arrays.get(i);
+			if (!GuardedJdbcValue.registerBuiltInArrayCleanup(array, statementContext))
+				statementContext.addCleanupOperation(array::free);
+		}
 	}
 
 	private void freeSqlArraysAfterFailure(@NonNull List<Array> arrays,
@@ -1322,7 +1325,7 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			return false;
 
 		for (CustomParameterBinder customParameterBinder : candidates) {
-			try (var callback = JdbcCallbackContext.guard(PreparedStatement.class, preparedStatement)) {
+			try (var callback = JdbcCallbackContext.guardBinder(statementContext, preparedStatement)) {
 				if (requireNonNull(customParameterBinder.bind(statementContext, callback.jdbc(), parameterIndex, parameter))
 						instanceof BindingResult.Handled) return true;
 			}
@@ -1351,7 +1354,7 @@ class DefaultPreparedStatementBinder implements PreparedStatementBinder {
 			return false;
 
 		for (CustomParameterBinder customParameterBinder : candidates) {
-			try (var callback = JdbcCallbackContext.guard(PreparedStatement.class, preparedStatement)) {
+			try (var callback = JdbcCallbackContext.guardBinder(statementContext, preparedStatement)) {
 				if (requireNonNull(customParameterBinder.bindNull(statementContext, callback.jdbc(), parameterIndex, targetType, sqlType))
 						instanceof BindingResult.Handled) return true;
 			}

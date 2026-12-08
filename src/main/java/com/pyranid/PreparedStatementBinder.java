@@ -27,7 +27,9 @@ import static java.util.Objects.requireNonNull;
 /**
  * Contract for binding parameters to SQL prepared statements. During a Pyranid query, the supplied statement
  * and JDBC objects reached through it are guarded and scoped to the binding callback. They work only on the callback's
- * thread.
+ * thread. Leave bound temporary values created through the statement's connection open when the callback
+ * returns. Pyranid frees those {@link java.sql.Blob}, {@link java.sql.Clob}, {@link java.sql.NClob},
+ * {@link java.sql.SQLXML} and {@link java.sql.Array} values when the statement or batch chunk finishes.
  * <p>
  * A production-ready concrete implementation is available via the following static methods:
  * <ul>

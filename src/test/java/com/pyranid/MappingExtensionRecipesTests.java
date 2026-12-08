@@ -105,6 +105,22 @@ class MappingExtensionRecipesTests {
 	}
 
 	@Test
+	void cachedRecordConstructorRetainsDiagnosticsAndAcceptsTheNextRow() {
+		InstanceProvider provider = new InstanceProvider() {};
+		var context = StatementContext.<ContactRecord>with(Statement.of("contacts", "SELECT name"), database(provider))
+				.resultSetRowType(ContactRecord.class).build();
+		assertEquals(new ContactRecord("Ada", null),
+				provider.provideRecord(context, ContactRecord.class, "Ada", null));
+
+		DatabaseException failure = assertThrows(DatabaseException.class,
+				() -> provider.provideRecord(context, ContactRecord.class, 42, null));
+		assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+		assertTrue(failure.getMessage().contains("name:java.lang.String, injected:java.lang.String"));
+		assertEquals(new ContactRecord("Grace", null),
+				provider.provideRecord(context, ContactRecord.class, "Grace", null));
+	}
+
+	@Test
 	void applicationLookupCanConstructAnExplicitlyAllowedPrivateRecord() {
 		Database defaults = database(null);
 		assertThrows(DatabaseException.class, () -> defaults.query("SELECT 'Ada' AS name FROM (VALUES (0))")

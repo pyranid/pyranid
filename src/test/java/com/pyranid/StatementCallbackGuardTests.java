@@ -486,7 +486,7 @@ class StatementCallbackGuardTests {
 							switch (operation.getName()) {
 								case "cancel" -> {
 									Thread owner = this.owner;
-									if (owner != null && (blockedIn(owner, "closing") || blockedIn(owner, "release")))
+									if (owner != null && (blockedIn(owner, "closeStatement") || blockedIn(owner, "release")))
 										this.cancelsStartedWhileOwnerWaits.incrementAndGet();
 									cancelling.set(true);
 									this.cancellations.incrementAndGet();
@@ -694,7 +694,7 @@ class StatementCallbackGuardTests {
 					return Optional.empty();
 				}));
 				assertTrue(source.cancelEntered.await(5, TimeUnit.SECONDS));
-				awaitBlockedIn(owner.get(), closes ? "closing" : "release", callback);
+				awaitBlockedIn(owner.get(), closes ? "closeStatement" : "release", callback);
 				source.cancelMayReturn.countDown();
 				assertEquals(Optional.empty(), callback.get(5, TimeUnit.SECONDS));
 				cancel.get().get(5, TimeUnit.SECONDS);

@@ -25,13 +25,22 @@ import org.testcontainers.oracle.OracleContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.sql.Blob;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.RowId;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 
 /**
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
@@ -52,6 +61,50 @@ public class OracleIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 	private static final OracleContainer ORACLE = new OracleContainer(ORACLE_IMAGE)
 			.withUsername("pyranid")
 			.withPassword("pyranid");
+
+	@Test
+	public void testBinderTemporaryBlobSurvivesInsertAndIsFreedBeforeTransactionEnds() {
+		AtomicReference<Blob> driverBlob = new AtomicReference<>(), callbackBlob = new AtomicReference<>();
+		DataSource source = observeResult(DataSource.class, dataSource(), "getConnection", connection ->
+				observeResult(Connection.class, (Connection) connection, "createBlob", value -> {
+					driverBlob.set((Blob) value);
+					return value;
+				}));
+		Database db = Database.with(source, DatabaseType.ORACLE).build();
+		String table = "pyr_oracle_temporary_blobs";
+		recreateTable(db, table, "CREATE TABLE " + table + " (payload BLOB NOT NULL)");
+		byte[] payload = {1, 2, 3};
+		PreparedStatementBinder binder = PreparedStatementBinder.withCustomParameterBinders(List.of(new CustomParameterBinder() {
+			@Override public Boolean appliesTo(TargetType type) { return type.matchesClass(byte[].class); }
+			@Override public BindingResult bind(StatementContext<?> context, PreparedStatement statement, Integer index, Object value)
+					throws SQLException {
+				Blob blob = statement.getConnection().createBlob();
+				callbackBlob.set(blob);
+				blob.setBytes(1, (byte[]) value);
+				statement.setBlob(index, blob);
+				return BindingResult.handled();
+			}
+		}));
+		db.transaction(() -> {
+			Assertions.assertEquals(1L, db.query("INSERT INTO " + table + " VALUES (:payload)")
+					.preparedStatementBinder(binder).bind("payload", payload).execute());
+			Assertions.assertThrows(IllegalStateException.class, callbackBlob.get()::length);
+			// Inspect the actual ojdbc locator before connection release could clean it up.
+			Assertions.assertThrows(SQLException.class, driverBlob.get()::length);
+		});
+		Assertions.assertArrayEquals(payload, db.query("SELECT payload FROM " + table).fetchObject(byte[].class).orElseThrow());
+	}
+
+	private static <T> T observeResult(Class<T> type, T delegate, String methodName, UnaryOperator<Object> observer) {
+		return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
+			try {
+				Object value = method.invoke(delegate, args);
+				return method.getName().equals(methodName) ? observer.apply(value) : value;
+			} catch (InvocationTargetException failure) {
+				throw failure.getCause();
+			}
+		}));
+	}
 
 	@Test
 	public void testOracleGeneratedKeysRejectNoColumnNameBeforeRowIdTrap() {

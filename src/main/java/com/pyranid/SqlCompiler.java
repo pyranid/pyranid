@@ -65,6 +65,8 @@ final class SqlCompiler {
 		boolean postgres = databaseType == DatabaseType.POSTGRESQL;
 		boolean duckDb = databaseType == DatabaseType.DUCK_DB;
 		boolean sqlite = databaseType == DatabaseType.SQLITE;
+		boolean oracle = databaseType == DatabaseType.ORACLE;
+		OracleJsonScope jsonScope = null;
 		boolean nestedComments = postgres || duckDb || databaseType == DatabaseType.SQL_SERVER;
 		boolean bracketIdentifiers = sqlite || databaseType == DatabaseType.SQL_SERVER;
 		boolean dollarQuotes = postgres || duckDb || databaseType == DatabaseType.GENERIC;
@@ -176,6 +178,9 @@ final class SqlCompiler {
 						continue;
 					}
 
+					if (jsonScope != null && jsonScope.object && singleQuoteStartIndex == jsonScope.memberStart
+							&& sql.charAt(singleQuoteStartIndex) == '\'')
+						jsonScope.literalKeyEnd = i;
 					inSingleQuote = false;
 					inSingleQuoteEscapesBackslash = false;
 					singleQuoteStartIndex = -1;
@@ -325,9 +330,23 @@ final class SqlCompiler {
 				continue;
 			}
 
+			if (oracle && (jsonScope != null || c == '(' || c == '{' || c == '[')) {
+				jsonScope = OracleJsonScope.track(sql, i, previousMeaningfulIndex, jsonScope);
+				if (c == ':' && jsonScope != null && jsonScope.endsKey(sql, previousMeaningfulIndex)) {
+					jsonScope.inValue = true;
+					// ojdbc can read a colon after an expression or a JDBC placeholder as a bind.
+					boolean plainLiteral = jsonScope.keepLiteralColon && previousMeaningfulIndex == jsonScope.literalKeyEnd
+							&& nextNonWhitespaceIndex(sql, previousMeaningfulIndex + 1) == i;
+					sqlFragment.append(plainLiteral ? ":" : " VALUE ");
+					previousMeaningfulIndex = i;
+					++i;
+					continue;
+				}
+			}
+
 			// SQL Server and SQLite always treat brackets as quoted identifiers, including after
 			// expressions (implicit aliases) and WHERE. Other modes retain their subscript behavior.
-			if (!duckDb && c == '['
+			if (!duckDb && jsonScope == null && c == '['
 					&& (bracketIdentifiers
 					|| !isBracketSubscriptStart(sql, i))) {
 				inBracketQuote = true;
@@ -355,7 +374,7 @@ final class SqlCompiler {
 				boolean dollarMarker = c == '$' && !isIdentifierContinuation(sql, i);
 				if (sqlite && isSqliteNativeMarker(c, next, dollarMarker))
 					throw nativeParameterException(sql, i);
-				if (databaseType == DatabaseType.ORACLE && c == ':' && digit)
+				if (oracle && c == ':' && digit)
 					throw nativeParameterException(sql, i);
 				if (dollarMarker && ((postgres && digit) || (duckDb && (digit || Character.isJavaIdentifierStart(next)))))
 					nativeMarkerIndex = i;
@@ -412,6 +431,90 @@ final class SqlCompiler {
 		if (nativeMarkerIndex >= 0 && !parameterNames.isEmpty())
 			throw nativeParameterException(sql, nativeMarkerIndex);
 		return new ParsedSql(sqlFragments, parameterNames);
+	}
+
+	/** Only the top level of an Oracle JSON object member admits a colon as a separator. */
+	private static final class OracleJsonScope {
+		private final @Nullable OracleJsonScope parent;
+		private final char close;
+		private final boolean object;
+		private final boolean keepLiteralColon;
+		private int literalKeyEnd = -1;
+		private int memberStart;
+		private int keyPrefixEnd = -1;
+		private boolean inValue;
+		private int caseDepth;
+
+		private OracleJsonScope(@Nullable OracleJsonScope parent, char close, boolean object, boolean keepLiteralColon, int start) {
+			this.parent = parent;
+			this.close = close;
+			this.object = object;
+			this.keepLiteralColon = keepLiteralColon;
+			this.memberStart = start;
+		}
+
+		static @Nullable OracleJsonScope track(String sql, int i, int previous, @Nullable OracleJsonScope scope) {
+			char c = sql.charAt(i);
+			if (c == '(' || c == '{' || c == '[') {
+				boolean objectFunction = c == '(' && wordEndsAt(sql, previous, "JSON_OBJECT");
+				boolean jsonPrefix = c != '(' && wordEndsAt(sql, previous, "JSON");
+				boolean arrayFunction = c == '(' && wordEndsAt(sql, previous, "JSON_ARRAY");
+				if (objectFunction || jsonPrefix || arrayFunction || scope != null) {
+					boolean object = objectFunction || c == '{';
+					// ojdbc recognizes plain quoted keys in JSON_OBJECT and JSON{...}/JSON[...].
+					// A bare object inside an ordinary function such as JSON_ARRAY needs VALUE.
+					boolean keepLiteralColon = objectFunction || jsonPrefix
+							? nextNonWhitespaceIndex(sql, previous + 1) == i
+							: c != '(' && scope != null && scope.keepLiteralColon;
+					char close = c == '(' ? ')' : c == '{' ? '}' : ']';
+					return new OracleJsonScope(scope, close, object, keepLiteralColon, object ? nextNonWhitespaceIndex(sql, i + 1) : i + 1);
+				}
+			}
+			if (scope == null)
+				return null;
+			if (c == scope.close)
+				return scope.parent;
+			if (scope.object) {
+				if (c == ',') {
+					scope.memberStart = nextNonWhitespaceIndex(sql, i + 1);
+					scope.inValue = false;
+					scope.caseDepth = 0;
+				} else if (!scope.inValue) {
+					if ((c == 'k' || c == 'K') && previous < scope.memberStart && wordAt(sql, i, "KEY"))
+						scope.keyPrefixEnd = i + 2;
+					else if ((c == 'c' || c == 'C') && wordAt(sql, i, "CASE"))
+						++scope.caseDepth;
+					else if ((c == 'e' || c == 'E') && scope.caseDepth > 0 && wordAt(sql, i, "END"))
+						--scope.caseDepth;
+					else if ((c == 'v' || c == 'V') && wordAt(sql, i, "VALUE") && scope.endsKey(sql, previous))
+						scope.inValue = true;
+				}
+			}
+			return scope;
+		}
+
+		private boolean endsKey(String sql, int last) {
+			if (!object || inValue || caseDepth != 0 || last < memberStart)
+				return false;
+			char c = sql.charAt(last);
+			return c == '\'' || c == '"' || c == ')' || c == '}' || c == ']'
+					|| isWordCharacter(c) && last != keyPrefixEnd;
+		}
+
+		private static boolean wordEndsAt(String sql, int last, String word) {
+			return wordAt(sql, last + 1 - word.length(), word);
+		}
+
+		private static boolean wordAt(String sql, int start, String word) {
+			int end = start + word.length();
+			return start >= 0 && sql.regionMatches(true, start, word, 0, word.length())
+					&& (start == 0 || !isWordCharacter(sql.charAt(start - 1)))
+					&& (end == sql.length() || !isWordCharacter(sql.charAt(end)));
+		}
+
+		private static boolean isWordCharacter(char c) {
+			return Character.isJavaIdentifierPart(c) || c == '#';
+		}
 	}
 
 	/** SQLite's native variable names can start with a digit or any non-ASCII character. */

@@ -10,8 +10,10 @@ package com.pyranid;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -88,16 +90,107 @@ final class SqliteTransactionReset {
 		XerialHandle.invoke(clearFirstStatement, handle.connection(), false);
 	}
 
+	/** Reads the incoming flag before Xerial applies its JDBC read-only mode to an application statement. */
+	static boolean readQueryOnly(@NonNull Connection connection, boolean autoCommit) throws SQLException {
+		if (autoCommit) return queryOnlyPragma(connection);
+
+		SqliteDialect.NativeConnection handle = SqliteDialect.nativeConnection(connection);
+		Boolean flag = handle == null ? null : readNativeQueryOnly(handle);
+		return flag != null ? flag : readQueryOnlyThroughStatementText(connection);
+	}
+
 	/**
-	 * Turns off SQLite's {@code query_only} setting. Under {@code explicit_readonly}, Xerial turns it on at the first
+	 * Read SQLite's flag on the prepared statement just as Xerial reads a row. Calling JDBC executeQuery() in a manual
+	 * transaction would first enforce Xerial's transaction mode, which can commit or turn on the very flag being read.
+	 * Xerial's public safeRunInt keeps the native statement open and holds its database lock during step and column_int.
+	 */
+	private static @Nullable Boolean readNativeQueryOnly(SqliteDialect.NativeConnection handle) throws SQLException {
+		var loader = handle.type().getClassLoader();
+		Class<?> statementType;
+		Field pointer;
+		Method safeRun;
+		Object readFlag;
+		try {
+			statementType = Class.forName("org.sqlite.core.CoreStatement", false, loader);
+			var databaseType = Class.forName("org.sqlite.core.DB", false, loader);
+			var callbackType = Class.forName("org.sqlite.core.SafeStmtPtr$SafePtrIntFunction", false, loader);
+			pointer = statementType.getField("pointer");
+			safeRun = pointer.getType().getMethod("safeRunInt", callbackType);
+			var step = databaseType.getMethod("step", long.class);
+			var throwError = databaseType.getMethod("throwex", int.class);
+			var column = databaseType.getMethod("column_int", long.class, int.class);
+			readFlag = Proxy.newProxyInstance(loader, new Class<?>[]{callbackType}, (proxy, method, args) -> {
+				Object database = args[0];
+				Object address = args[1];
+				int result = (int) XerialHandle.invoke(step, database, address);
+				if (result != 100) XerialHandle.invoke(throwError, database, result); // SQLITE_ROW
+				return XerialHandle.invoke(column, database, address, 0);
+			});
+		} catch (ClassNotFoundException | NoSuchMethodException | NoSuchFieldException | SecurityException unavailable) {
+			return null;
+		}
+		try (var statement = ((Connection) handle.connection()).prepareStatement("PRAGMA query_only")) {
+			if (!statementType.isInstance(statement)) return null;
+			try {
+				return (int) XerialHandle.invoke(safeRun, pointer.get(statement), readFlag) != 0;
+			} catch (IllegalAccessException unavailable) {
+				return null;
+			}
+		}
+	}
+
+	private static boolean queryOnlyPragma(Connection connection) throws SQLException {
+		try (var statement = connection.prepareStatement("PRAGMA query_only"); var rows = statement.executeQuery()) {
+			if (!rows.next()) throw new SQLException("SQLite returned no query_only setting");
+			int flag = rows.getInt(1);
+			if (rows.wasNull() || (flag != 0 && flag != 1)) throw new SQLException("Invalid SQLite query_only setting");
+			return flag == 1;
+		}
+	}
+
+	/**
+	 * An opaque wrapper hides Xerial's transaction mode. Xerial runs SQL text sent through executeUpdate without its
+	 * enforcement and discards result rows. SQLite accepts an integer LIMIT and rejects NULL with SQLITE_MISMATCH, so
+	 * each check can succeed only for the flag it names. No check writes or changes a setting. Qualify the table-valued
+	 * pragma in a schema without an object of the same name so an application table or view cannot supply the result.
+	 */
+	private static boolean readQueryOnlyThroughStatementText(Connection connection) throws SQLException {
+		try (Statement statement = connection.createStatement()) {
+			String schema = pragmaAvailable(statement, "temp") ? "temp" : "main";
+			if (schema.equals("main") && !pragmaAvailable(statement, schema))
+				throw new SQLException("SQLite's query_only pragma is shadowed in both temp and main");
+			String pragma = schema + ".pragma_query_only()";
+			if (acceptsLimit(statement, "SELECT CASE query_only WHEN 0 THEN 0 END FROM " + pragma)) return false;
+			if (acceptsLimit(statement, "SELECT CASE query_only WHEN 1 THEN 0 END FROM " + pragma)) return true;
+			throw new SQLException("Unable to determine SQLite's query_only setting");
+		}
+	}
+
+	private static boolean pragmaAvailable(Statement statement, String schema) throws SQLException {
+		return acceptsLimit(statement, "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM " + schema
+				+ ".sqlite_schema WHERE name = 'pragma_query_only' COLLATE NOCASE) THEN 0 END");
+	}
+
+	private static boolean acceptsLimit(Statement statement, String limit) throws SQLException {
+		try {
+			statement.executeUpdate("SELECT 1 LIMIT (" + limit + ")");
+			return true;
+		} catch (SQLException failure) {
+			if (failure.getErrorCode() != 20 || JdbcFallbacks.isTerminal(failure)) throw failure;
+			return false;
+		}
+	}
+
+	/**
+	 * Sets SQLite's {@code query_only} setting. Under {@code explicit_readonly}, Xerial turns it on at the first
 	 * statement of a transaction while the connection's read-only setting is true, and turns it off only when it upgrades a
 	 * {@code DEFERRED} transaction at its first read-write statement. While it is on, every write fails, and so does
 	 * {@code BEGIN IMMEDIATE} or {@code BEGIN EXCLUSIVE}, which Xerial sends after each commit and rollback when that is the
 	 * configured {@code transaction_mode}. The pragma takes no lock and changes no transaction.
 	 */
-	static void clearQueryOnly(@NonNull Connection connection) throws SQLException {
+	static void setQueryOnly(@NonNull Connection connection, boolean enabled) throws SQLException {
 		requireNonNull(connection);
-		execute(connection, "PRAGMA query_only = false");
+		execute(connection, enabled ? "PRAGMA query_only = true" : "PRAGMA query_only = false");
 	}
 
 	/**

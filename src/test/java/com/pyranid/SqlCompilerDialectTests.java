@@ -196,6 +196,46 @@ class SqlCompilerDialectTests {
 	}
 
 	@Test
+	void oracleJsonObjectSeparatorsPreserveCompactLiteralsAndBindOrder() {
+		for (int capacity : new int[]{0, 16}) {
+			var compiler = new SqlCompiler(DatabaseType.ORACLE, capacity);
+			for (String literal : List.of("JSON_OBJECT('answer':42 RETURNING VARCHAR2)", "JSON{'a':[{'b':1e2}]}",
+					"json_object('isn''t a parameter:9':42, 'b' : 0)")) {
+				var parsed = compiler.compile("SELECT " + literal + " FROM dual");
+				assertEquals(List.of(), parsed.parameterNames);
+				assertEquals(List.of("SELECT " + literal + " FROM dual"), parsed.sqlFragments);
+			}
+			String quoted = "JSON_OBJECT(q'!a,b) :9!' /* keep */ :42, 'a'||'b':2, CASE WHEN :flag=1 THEN 'x' ELSE 'y' END:3)";
+			var expressions = compiler.compile(quoted);
+			assertEquals(List.of("flag"), expressions.parameterNames);
+			assertEquals("JSON_OBJECT(q'!a,b) :9!' /* keep */  VALUE 42, 'a'||'b' VALUE 2, CASE WHEN ?=1 THEN 'x' ELSE 'y' END VALUE 3)",
+					String.join("?", expressions.sqlFragments));
+			String sql = "SELECT JSON_OBJECT(:key:42, 'child':JSON{'nested'::value}, 'last' VALUE :last), :outside FROM dual";
+			var parsed = compiler.compile(sql);
+			assertEquals(List.of("key", "value", "last", "outside"), parsed.parameterNames);
+			assertEquals("SELECT JSON_OBJECT(? VALUE 42, 'child':JSON{'nested':?}, 'last' VALUE ?), ? FROM dual",
+					String.join("?", parsed.sqlFragments));
+		}
+	}
+
+	@Test
+	void genuineOracleNumericBindsStillFailInsideAndAroundJsonConstructors() {
+		for (String sql : List.of("SELECT :1, JSON_OBJECT('k':42) FROM dual", "SELECT JSON{'k':42}, :1 FROM dual",
+				"SELECT JSON_OBJECT(:1 VALUE 42) FROM dual", "SELECT JSON_OBJECT(KEY /* prefix */ :1 VALUE 2) FROM dual",
+				"SELECT JSON_OBJECT('k' VALUE :1) FROM dual", "SELECT JSON_OBJECT('k': :1) FROM dual",
+				"SELECT JSON_OBJECT('k'::1) FROM dual", "SELECT JSON_OBJECT('k':42 + :1) FROM dual",
+				"SELECT JSON_OBJECT(UPPER(:1):42) FROM dual", "SELECT JSON_OBJECT('k'||:1 VALUE 2) FROM dual", "SELECT JSON_OBJECT('a':42, :1 VALUE 2) FROM dual",
+				"SELECT JSON_OBJECT(CASE WHEN 1=1 THEN :1 ELSE 'b' END:42) FROM dual",
+				"SELECT JSON{'a':[:1]} FROM dual", "SELECT JSON[{'ok':42},:1] FROM dual",
+				"SELECT JSON_OBJECT('a' : (SELECT :1 FROM dual)) FROM dual", "SELECT other_json_object(:1) FROM dual",
+				"SELECT vendor#JSON_OBJECT('k':1) FROM dual", "SELECT JSON_OBJECTAGG('k':1) FROM dual")) {
+			IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+					() -> SqlCompiler.parseNamedParameterSql(sql, DatabaseType.ORACLE), sql);
+			assertTrue(failure.getMessage().startsWith("Native parameter at offset " + sql.indexOf(":1") + " "), sql);
+		}
+	}
+
+	@Test
 	void nativeHostMarkersCannotShiftOrAliasPyranidBindings() {
 		for (int capacity : new int[]{0, 16}) {
 			for (DatabaseType type : List.of(DatabaseType.SQLITE, DatabaseType.POSTGRESQL, DatabaseType.DUCK_DB, DatabaseType.ORACLE)) {

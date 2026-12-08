@@ -42,8 +42,10 @@ import java.sql.ShardingKey;
 import java.sql.Statement;
 import java.sql.Struct;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.WeakHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -69,16 +71,21 @@ final class PyranidRawConnection implements Connection {
 	// being cancellable, so neither a close nor release() can overtake a cancel already under way. Fair, so a thread that
 	// keeps cancelling cannot hold off a close or release() that is waiting.
 	private final @Nullable ReentrantLock cancelLock;
-	// Cancel handles, one per native statement and shared by all its views. Views hold their handle strongly; this map
-	// holds statements and handles weakly, so a statement the driver closes or the callback drops can still be collected
-	// while the callback runs. Created on first use and used only on the owner thread.
-	private @Nullable Map<StatementKey, WeakReference<CrossThreadCancel>> cancellations;
+	// Cancel handles, one per native statement and shared by all its views. Weak keys and weak open handles let
+	// dropped statements be collected during the callback. A failed close retires the handle and keeps it available
+	// to other views of the same statement. Created on first use and used only on the owner thread.
+	private @Nullable Map<StatementKey, CancellationReference> cancellations;
+	// Owner-thread only. A driver exception may itself retain JDBC objects, so drop failures at callback release.
+	private @Nullable Map<CrossThreadCancel, Throwable> closeFailures;
 	private @Nullable ReferenceQueue<Statement> collectedStatements;
 	private @Nullable ResultSet borrowedCursor;
 	private @Nullable Statement borrowedStatement;
 	private boolean cursorStatementKnown;
 	private GuardedJdbcValue.@Nullable TypeMap typeMap;
 	private final Map<GuardedJdbcValue, Object> activeViews = new java.util.WeakHashMap<>();
+	private @Nullable StatementContext<?> bindingContext;
+	private @Nullable PreparedStatement delegatedBindingStatement;
+	private @Nullable Map<Object, BindingResource<?>> bindingResources;
 	@Nullable
 	private Transaction sqliteTransaction;
 
@@ -117,20 +124,24 @@ final class PyranidRawConnection implements Connection {
 			lock.lock();
 			try {
 				this.released = true;
-				Map<StatementKey, WeakReference<CrossThreadCancel>> cancellations = this.cancellations;
+				Map<StatementKey, CancellationReference> cancellations = this.cancellations;
 				if (cancellations != null) {
-					for (WeakReference<CrossThreadCancel> reference : cancellations.values()) {
+					for (CancellationReference reference : cancellations.values()) {
 						CrossThreadCancel cancellation = reference.get();
 						if (cancellation != null) cancellation.statement = null;
 					}
 				}
 				this.cancellations = null;
+				this.closeFailures = null;
 				this.collectedStatements = null;
 			} finally {
 				lock.unlock();
 			}
 		}
 		this.activeViews.clear();
+		this.bindingContext = null;
+		this.delegatedBindingStatement = null;
+		this.bindingResources = null;
 		this.borrowedCursor = null;
 		this.borrowedStatement = null;
 		this.connection = null;
@@ -142,6 +153,81 @@ final class PyranidRawConnection implements Connection {
 		return declaredType.cast(GuardedJdbcValue.wrap(this, declaredType, value, false, null));
 	}
 
+	void manageBindingResources(StatementContext<?> context, PreparedStatement statement, boolean ownsStatement) {
+		if (ownsStatement) this.bindingContext = context;
+		else {
+			// All JDBC values in this nested binding scope must originate from the caller's statement and its
+			// reported connection. A forwarding decorator then receives at most the same views it supplied.
+			this.delegatedBindingStatement = statement;
+			this.connection = null;
+			this.typeMap = null;
+		}
+	}
+
+	boolean delegatesBinding() {
+		return this.delegatedBindingStatement != null;
+	}
+
+	// A binding callback ends before JDBC consumes its parameters. Queue native cleanup separately from the
+	// callback views, which must still expire immediately. The same queue handles failed binds and batch chunks.
+	private <T> T guardCreated(Class<T> type, T value, ResourceFree<T> free) {
+		if (this.bindingContext != null && value != null) {
+			if (this.bindingResources == null) this.bindingResources = new IdentityHashMap<>();
+			if (!this.bindingResources.containsKey(value)) {
+				var resource = new BindingResource<>(value, free);
+				this.bindingResources.put(value, resource);
+				this.bindingContext.addCleanupOperation(resource::closeAfterCallbackBinding);
+			}
+		}
+		return guard(type, value);
+	}
+
+	boolean freeBindingResource(Object value) throws SQLException {
+		BindingResource<?> resource = this.bindingResources == null ? null : this.bindingResources.get(value);
+		if (resource == null) return false;
+		resource.close();
+		return true;
+	}
+
+	boolean registerBuiltInArrayCleanup(GuardedJdbcValue view, StatementContext<?> context) {
+		if (this.bindingContext != context || this.bindingResources == null) return false;
+		BindingResource<?> resource = this.bindingResources.get(this.activeViews.get(view));
+		if (resource == null) return false;
+		// A forwarding statement may return this binding callback's connection to the default binder. Let its
+		// normal cleanup order free outer arrays before their elements, without queuing a scoped view.
+		if (!resource.builtInArray) {
+			context.addCleanupOperation(resource);
+			resource.builtInArray = true;
+		}
+		return true;
+	}
+
+	@FunctionalInterface
+	private interface ResourceFree<T> { void free(T value) throws SQLException; }
+
+	private static final class BindingResource<T> implements AutoCloseable {
+		private @Nullable T value;
+		private final ResourceFree<T> free;
+		private boolean builtInArray;
+
+		private BindingResource(T value, ResourceFree<T> free) {
+			this.value = value;
+			this.free = free;
+		}
+
+		private void closeAfterCallbackBinding() throws SQLException {
+			if (!this.builtInArray) close();
+		}
+
+		@Override public void close() throws SQLException {
+			T resource = this.value;
+			if (resource != null) {
+				this.free.free(resource);
+				this.value = null;
+			}
+		}
+	}
+
 	/**
 	 * Returns what lets any thread cancel a statement the callback created, or null if this handle confines its statements
 	 * to the owner thread. Every view of the same native statement shares one.
@@ -149,39 +235,75 @@ final class PyranidRawConnection implements Connection {
 	GuardedJdbcValue.@Nullable Cancellation cancellation(Statement statement) {
 		if (!this.crossThreadCancel) return null;
 		assertUsable();
-		Map<StatementKey, WeakReference<CrossThreadCancel>> cancellations = this.cancellations;
+		Map<StatementKey, CancellationReference> cancellations = this.cancellations;
 		ReferenceQueue<Statement> collected = this.collectedStatements;
 		if (cancellations == null || collected == null) {
 			this.cancellations = cancellations = new HashMap<>();
 			this.collectedStatements = collected = new ReferenceQueue<>();
 		}
 		for (Reference<? extends Statement> key; (key = collected.poll()) != null; ) cancellations.remove(key);
-		WeakReference<CrossThreadCancel> existing = cancellations.get(new StatementKey(statement, null));
+		CancellationReference existing = cancellations.get(new StatementKey(statement, null));
 		CrossThreadCancel cancellation = existing == null ? null : existing.get();
 		if (cancellation == null) {
 			cancellation = new CrossThreadCancel(statement);
-			cancellations.put(new StatementKey(statement, collected), new WeakReference<>(cancellation));
+			cancellations.put(new StatementKey(statement, collected), new CancellationReference(cancellation));
 		}
 		return cancellation;
 	}
 
 	/**
-	 * Called on the owner thread before the callback closes a statement another thread may cancel. Returns false if the
-	 * callback already closed it: the close must then not reach the driver, which may have given the same native
-	 * statement to other work, as Connector/J's statement cache does.
+	 * Stop cancellation before closing on the owner thread. Even when close throws, the driver may have already
+	 * recycled the statement. Its old views must report that failure without closing the native statement again.
 	 */
-	boolean closing(CrossThreadCancel cancellation) {
+	void closeStatement(CrossThreadCancel cancellation, Method method) throws Throwable {
+		Statement target;
 		ReentrantLock lock = requireNonNull(this.cancelLock);
 		lock.lock();
 		try {
-			Statement target = cancellation.statement;
-			if (target == null) return false;
-			Map<StatementKey, WeakReference<CrossThreadCancel>> cancellations = this.cancellations;
-			if (cancellations != null) cancellations.remove(new StatementKey(target, null));
+			target = cancellation.statement;
+			if (target == null) {
+				Throwable failure = this.closeFailures == null ? null : this.closeFailures.get(cancellation);
+				// A fresh exception also lets try-with-resources suppress it on the original close failure.
+				if (failure != null) throw new SQLException("Previous statement close failed", failure);
+				return;
+			}
 			cancellation.statement = null;
-			return true;
 		} finally {
 			lock.unlock();
+		}
+		try {
+			invoke(method, target, null);
+		} catch (Throwable failure) {
+			if (this.closeFailures == null) this.closeFailures = new WeakHashMap<>();
+			this.closeFailures.put(cancellation, failure);
+			requireNonNull(this.cancellations).get(new StatementKey(target, null)).failed = cancellation;
+			throw failure;
+		}
+		// Keep aliases on the retired handle until the driver's close is finished, including any reentrant calls.
+		if (this.cancellations != null) this.cancellations.remove(new StatementKey(target, null));
+	}
+
+	private <T extends Statement> T guardNewStatement(Class<T> type, T statement) {
+		// After a failed close, rediscovering a statement through a cursor still yields the failed handle. Only a
+		// connection factory can establish that the driver has handed the same statement out for a new use.
+		if (this.closeFailures != null && this.cancellations != null) {
+			var key = new StatementKey(statement, null);
+			var existing = this.cancellations.get(key);
+			if (existing != null && this.closeFailures.containsKey(existing.get())) this.cancellations.remove(key);
+		}
+		return guard(type, statement);
+	}
+
+	/** Keep a failed handle discoverable through its weak statement key even after the last view is collected. */
+	private static final class CancellationReference extends WeakReference<CrossThreadCancel> {
+		private @Nullable CrossThreadCancel failed;
+
+		private CancellationReference(CrossThreadCancel cancellation) {
+			super(cancellation);
+		}
+
+		@Override public @Nullable CrossThreadCancel get() {
+			return this.failed != null ? this.failed : super.get();
 		}
 	}
 
@@ -255,19 +377,22 @@ final class PyranidRawConnection implements Connection {
 		return GuardedJdbcValue.mappedValue(value, origin != null && origin.typeMapsUnsupported());
 	}
 
-	private Connection connection() {
+	private Connection connection() throws SQLException {
 		assertUsable();
+		if (this.connection == null)
+			this.connection = requireNonNull(this.delegatedBindingStatement).getConnection();
 		return requireNonNull(this.connection);
 	}
 
 	/** Internal metadata recovery must not expose transaction controls through the public raw handle. */
-	Connection metadataConnection() {
-		return connection();
+	Connection metadataConnection() throws SQLException {
+		Connection source = connection();
+		return source instanceof PyranidRawConnection parent ? parent.metadataConnection() : source;
 	}
 
 	@Override
 	public Statement createStatement() throws SQLException {
-		return guard(Statement.class, connection().createStatement());
+		return guardNewStatement(Statement.class, connection().createStatement());
 	}
 
 	@Override
@@ -364,7 +489,7 @@ final class PyranidRawConnection implements Connection {
 	@Override
 	public Statement createStatement(int resultSetType,
 																	 int resultSetConcurrency) throws SQLException {
-		return guard(Statement.class, connection().createStatement(resultSetType, resultSetConcurrency));
+		return guardNewStatement(Statement.class, connection().createStatement(resultSetType, resultSetConcurrency));
 	}
 
 	@Override
@@ -427,7 +552,7 @@ final class PyranidRawConnection implements Connection {
 	public Statement createStatement(int resultSetType,
 																	 int resultSetConcurrency,
 																	 int resultSetHoldability) throws SQLException {
-		return guard(Statement.class, connection().createStatement(resultSetType, resultSetConcurrency, resultSetHoldability));
+		return guardNewStatement(Statement.class, connection().createStatement(resultSetType, resultSetConcurrency, resultSetHoldability));
 	}
 
 	@Override
@@ -466,22 +591,22 @@ final class PyranidRawConnection implements Connection {
 
 	@Override
 	public Clob createClob() throws SQLException {
-		return guard(Clob.class, connection().createClob());
+		return guardCreated(Clob.class, connection().createClob(), Clob::free);
 	}
 
 	@Override
 	public Blob createBlob() throws SQLException {
-		return guard(Blob.class, connection().createBlob());
+		return guardCreated(Blob.class, connection().createBlob(), Blob::free);
 	}
 
 	@Override
 	public NClob createNClob() throws SQLException {
-		return guard(NClob.class, connection().createNClob());
+		return guardCreated(NClob.class, connection().createNClob(), NClob::free);
 	}
 
 	@Override
 	public SQLXML createSQLXML() throws SQLException {
-		return guard(SQLXML.class, connection().createSQLXML());
+		return guardCreated(SQLXML.class, connection().createSQLXML(), SQLXML::free);
 	}
 
 	@Override
@@ -518,7 +643,7 @@ final class PyranidRawConnection implements Connection {
 	@Override
 	public Array createArrayOf(String typeName,
 														 Object[] elements) throws SQLException {
-		return guard(Array.class, connection().createArrayOf(typeName, (Object[]) GuardedJdbcValue.argument(this, elements)));
+		return guardCreated(Array.class, connection().createArrayOf(typeName, (Object[]) GuardedJdbcValue.argument(this, elements)), Array::free);
 	}
 
 	@Override
@@ -610,7 +735,7 @@ final class PyranidRawConnection implements Connection {
 		Transaction sqlite = this.sqliteTransaction;
 		if (sqlite != null) sqlite.checkSqliteTransaction();
 		try {
-			return guard(statementType, preparation.prepare());
+			return guardNewStatement(statementType, preparation.prepare());
 		} catch (SQLException | RuntimeException | Error failure) {
 			if (sqlite != null) sqlite.recordSqliteJdbcFailure(failure);
 			throw failure;

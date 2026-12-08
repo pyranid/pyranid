@@ -606,6 +606,111 @@ class SqlitePooledConnectionIT {
 	}
 
 	@Test
+	void readOnlyTransactionPreservesThePoolsQueryOnlySetting(@TempDir Path directory) throws Exception {
+		var readOnly = TransactionOptions.withReadOnly(true).build();
+		for (boolean autoCommit : new boolean[]{true, false}) {
+			for (boolean enabled : new boolean[]{true, false}) {
+				for (boolean hidden : new boolean[]{false, true}) {
+					var shape = "autocommit-" + autoCommit + "-query-only-" + enabled + "-hidden-" + hidden;
+					var options = new Options().driver(config -> config.setExplicitReadOnly(true))
+							.pool(config -> config.setAutoCommit(autoCommit));
+					if (hidden) options.wrapper(pool -> new TranslatingDataSource(pool, true, false));
+					try (var fixture = new Fixture(directory.resolve(shape), options)) {
+						var driver = fixture.physical.get(0);
+						// A user table or view can shadow SQLite's table-valued pragma.
+						try (var statement = driver.createStatement()) {
+							if (!hidden || enabled) statement.executeUpdate("CREATE TABLE main.pragma_query_only (query_only INTEGER)");
+							if (!hidden || !enabled) statement.executeUpdate("CREATE TEMP VIEW pragma_query_only AS SELECT 0 AS query_only");
+						}
+						// End Hikari's validation transaction, then install the application's connection-local setting.
+						if (autoCommit) driver.setAutoCommit(false);
+						driver.commit();
+						if (autoCommit) driver.setAutoCommit(true);
+						try (var stmt = driver.createStatement()) {
+							stmt.executeUpdate("PRAGMA query_only = " + enabled);
+						}
+						for (boolean rollBack : new boolean[]{false, true}) {
+							var outcome = fixture.database.transactionWithOutcome(readOnly, () -> {
+								assertEquals(1, fixture.database.query("SELECT 1").fetchObject(Integer.class).orElseThrow(), shape);
+								if (rollBack) fixture.database.currentTransaction().orElseThrow().setRollbackOnly(true);
+							});
+							assertEquals(Optional.empty(), outcome.getFailure(), shape);
+							assertEquals(rollBack ? TransactionResult.ROLLED_BACK : TransactionResult.COMMITTED, outcome.getResult(), shape);
+							// On a manual pool, reading the pragma through JDBC in DEFERRED mode can itself change it.
+							// The transaction has completed, so briefly use autocommit to inspect the same physical connection.
+							if (!autoCommit) driver.setAutoCommit(true);
+							try (var check = driver.prepareStatement("PRAGMA query_only"); var result = check.executeQuery()) {
+								assertTrue(result.next());
+								assertEquals(enabled, result.getBoolean(1), shape);
+							} finally {
+								if (!autoCommit) driver.setAutoCommit(false);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void opaqueManualQueryOnlySnapshotPreservesDriverFailures(@TempDir Path directory) throws Exception {
+		var options = new Options().driver(config -> config.setExplicitReadOnly(true)).pool(config -> config.setAutoCommit(false))
+				.wrapper(pool -> new TranslatingDataSource(pool, true, false));
+		for (var failure : List.of(new SQLiteException("read failed", SQLiteErrorCode.SQLITE_IOERR),
+				new SQLiteException("interrupt", SQLiteErrorCode.SQLITE_INTERRUPT),
+				new java.sql.SQLNonTransientConnectionException("connection lost", "08006", 20))) {
+			try (var fixture = new Fixture(directory.resolve(failure.getMessage()), options)) {
+				fixture.physical.get(0).rollback();
+				options.faults.queryOnlySnapshotFailure.set(failure);
+				var outcome = fixture.database.transactionWithOutcome(TransactionOptions.withReadOnly(true).build(),
+						() -> fixture.database.query("SELECT 1").fetchObject(Integer.class));
+				// A connection error makes Hikari discard the connection before rollback; the outcome then stays unknown.
+				assertEquals("08006".equals(failure.getSQLState()) ? TransactionResult.IN_DOUBT : TransactionResult.ROLLED_BACK,
+						outcome.getResult());
+				assertSame(failure, outcome.getFailure().orElseThrow().getCause());
+				assertNull(options.faults.queryOnlySnapshotFailure.get());
+			}
+		}
+	}
+
+	@Test
+	void partialReadOnlySetupRestoresBothBorrowedSettings(@TempDir Path directory) throws Exception {
+		for (boolean enabled : new boolean[]{false, true}) {
+			var options = new Options().driver(config -> config.setExplicitReadOnly(true))
+					.pool(config -> config.setConnectionInitSql("PRAGMA query_only = " + enabled));
+			try (var fixture = new Fixture(directory.resolve(String.valueOf(enabled)), options)) {
+				options.faults.partialReadOnlySetup.set(!enabled);
+				var outcome = fixture.database.transactionWithOutcome(TransactionOptions.withReadOnly(true).build(),
+						() -> fixture.database.query("SELECT 1").fetchObject(Integer.class));
+				assertEquals(TransactionResult.ROLLED_BACK, outcome.getResult());
+				assertEquals("setReadOnly failed after changing both settings", outcome.getFailure().orElseThrow().getCause().getMessage());
+				try (var next = fixture.pool.getConnection(); var query = next.prepareStatement("PRAGMA query_only");
+						 var row = query.executeQuery()) {
+					assertSame(fixture.physical.get(0), next.unwrap(SQLiteConnection.class));
+					assertFalse(next.isReadOnly());
+					assertTrue(row.next());
+					assertEquals(enabled, row.getBoolean(1));
+				}
+			}
+		}
+	}
+
+	@Test
+	void failureRestoringQueryOnlyDiscardsTheConnection(@TempDir Path directory) throws Exception {
+		var options = new Options().driver(config -> config.setExplicitReadOnly(true))
+				.pool(config -> config.setConnectionInitSql("PRAGMA query_only = ON"));
+		try (var fixture = new Fixture(directory, options)) {
+			var outcome = fixture.database.transactionWithOutcome(TransactionOptions.withReadOnly(true).build(), () -> {
+				fixture.database.query("SELECT 1").fetchObject(Integer.class);
+				options.faults.queryOnlyRestoreFailure.set(true);
+			});
+			assertEquals(TransactionResult.COMMITTED, outcome.getResult());
+			assertEquals("Unable to restore SQLite's original query_only setting", outcome.getFailure().orElseThrow().getMessage());
+			assertTrue(fixture.physical.get(0).isClosed());
+		}
+	}
+
+	@Test
 	void explicitReadOnlyReadOnlyTransactionLeavesTheConnectionWritable(@TempDir Path directory) throws Exception {
 		// Under explicit_readonly, Xerial turns on query_only at the first statement of a read-only transaction, and turns it
 		// off only when it upgrades a DEFERRED transaction. Left on, it fails every later write, and under IMMEDIATE or
@@ -1341,6 +1446,9 @@ class SqlitePooledConnectionIT {
 		private final AtomicReference<SqlAction> beforeNextBegin = new AtomicReference<>();
 		/** How many more times turning off {@code query_only} through statement text fails. */
 		private final AtomicInteger queryOnlyClearFailures = new AtomicInteger();
+		private final AtomicBoolean queryOnlyRestoreFailure = new AtomicBoolean();
+		private final AtomicReference<Boolean> partialReadOnlySetup = new AtomicReference<>();
+		private final AtomicReference<SQLException> queryOnlySnapshotFailure = new AtomicReference<>();
 		/** Runs in place of the next {@code commit()}, to stand in for what SQLite can do. */
 		private final AtomicReference<CommitReplacement> replaceNextCommit = new AtomicReference<>();
 		/** Pyranid's listener, as last added to a driver connection. */
@@ -1465,10 +1573,25 @@ class SqlitePooledConnectionIT {
 							return super.prepareStatement(sql);
 						}
 
+						@Override public void setReadOnly(boolean readOnly) throws SQLException {
+							super.setReadOnly(readOnly);
+							Boolean flag = faults.partialReadOnlySetup.getAndSet(null);
+							if (flag != null) {
+								try (var statement = createStatement()) { statement.executeUpdate("PRAGMA query_only = " + flag); }
+								throw new SQLException("setReadOnly failed after changing both settings");
+							}
+						}
+
 						@Override public Statement createStatement() throws SQLException {
 							checkOpen();
 							return new JDBC4Statement(this) {
 								@Override public int executeUpdate(String sql) throws SQLException {
+									if (sql.startsWith("SELECT 1 LIMIT")) {
+										var readFailure = faults.queryOnlySnapshotFailure.getAndSet(null);
+										if (readFailure != null) throw readFailure;
+									}
+									if (sql.equals("PRAGMA query_only = true") && faults.queryOnlyRestoreFailure.getAndSet(false))
+										throw new SQLiteException("query_only restore failed", SQLiteErrorCode.SQLITE_IOERR);
 									if (sql.equals("PRAGMA query_only = false")
 											&& faults.queryOnlyClearFailures.getAndUpdate(count -> Math.max(0, count - 1)) > 0)
 										throw new SQLiteException("[SQLITE_IOERR] query_only could not be changed", SQLiteErrorCode.SQLITE_IOERR);
@@ -1644,11 +1767,12 @@ class SqlitePooledConnectionIT {
 	}
 
 	/** Replaces every driver exception, as some wrappers do. A hiding one also refuses to unwrap. */
-	private record TranslatingDataSource(DataSource pool, boolean hiding) implements DataSource {
+	private record TranslatingDataSource(DataSource pool, boolean hiding, boolean translateErrors) implements DataSource {
+		TranslatingDataSource(DataSource pool, boolean hiding) { this(pool, hiding, true); }
 		TranslatingDataSource(DataSource pool) { this(pool, false); }
 
 		@Override public Connection getConnection() throws SQLException {
-			return (Connection) translating(Connection.class, this.pool.getConnection(), this.hiding);
+			return (Connection) translating(Connection.class, this.pool.getConnection(), this.hiding, this.translateErrors);
 		}
 
 		@Override public Connection getConnection(String user, String password) { throw new UnsupportedOperationException(); }
@@ -1667,7 +1791,7 @@ class SqlitePooledConnectionIT {
 
 		@Override public boolean isWrapperFor(Class<?> type) throws SQLException { return this.pool.isWrapperFor(type); }
 
-		private static Object translating(Class<?> type, Object target, boolean hiding) {
+		private static Object translating(Class<?> type, Object target, boolean hiding, boolean translateErrors) {
 			return Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, arguments) -> {
 				if (hiding && method.getName().equals("isWrapperFor")) return false;
 				if (hiding && method.getName().equals("unwrap")) throw new SQLException("translated: not a wrapper");
@@ -1676,14 +1800,14 @@ class SqlitePooledConnectionIT {
 					result = method.invoke(target, arguments);
 				} catch (InvocationTargetException e) {
 					Throwable cause = e.getCause();
-					if (cause instanceof SQLException failure)
+					if (translateErrors && cause instanceof SQLException failure)
 						throw new SQLException("translated: " + failure.getMessage(), failure.getSQLState(), failure.getErrorCode(), failure);
 					throw cause;
 				}
 				Class<?> returned = method.getReturnType();
 				boolean jdbc = returned.isInterface() && returned.getPackageName().equals("java.sql") && result != null
 						&& !method.getName().equals("unwrap");
-				return jdbc ? translating(returned, result, hiding) : result;
+				return jdbc ? translating(returned, result, hiding, translateErrors) : result;
 			});
 		}
 	}
