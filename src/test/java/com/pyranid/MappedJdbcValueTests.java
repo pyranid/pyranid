@@ -157,11 +157,16 @@ class MappedJdbcValueTests {
 	void rowIdImplementingAnotherJdbcInterfaceKeepsTheGettersReturnType() throws Exception {
 		RowId hybrid = (RowId) Proxy.newProxyInstance(RowId.class.getClassLoader(), new Class<?>[]{RowId.class, Wrapper.class},
 				(proxy, method, args) -> {
-					if (method.getName().equals("getBytes")) return new byte[]{42};
-					throw new AssertionError(method);
+					return switch (method.getName()) {
+						case "getBytes" -> new byte[]{42};
+						case "hashCode" -> 42;
+						default -> throw new AssertionError(method);
+					};
 				});
 		RowId mapped = assertInstanceOf(RowId.class, PyranidRawConnection.guardMappedValue(hybrid));
 		assertFalse(mapped instanceof Wrapper);
+		assertEquals(mapped, PyranidRawConnection.guardMappedValue(hybrid));
+		assertEquals(42, mapped.hashCode());
 		assertArrayEquals(new byte[]{42}, mapped.getBytes());
 		try (var connection = dataSource().getConnection()) {
 			var scope = new PyranidRawConnection(connection);

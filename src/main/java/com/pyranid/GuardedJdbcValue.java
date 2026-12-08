@@ -164,7 +164,7 @@ final class GuardedJdbcValue implements InvocationHandler {
 			if (type.isArray()) {
 				Class<?> component = type.getComponentType();
 				// An array class is final even when its elements can be subtypes (e.g. Object[][]).
-				if (component.isPrimitive() || (Modifier.isFinal(component.getModifiers()) && get(component) == Shape.PLAIN))
+				if (component.isPrimitive() || (Modifier.isFinal(component.getModifiers()) && isPlainClass(component)))
 					return Shape.PLAIN;
 				return Shape.CONTAINER;
 			}
@@ -189,7 +189,13 @@ final class GuardedJdbcValue implements InvocationHandler {
 	}
 
 	static boolean isPlainClass(Class<?> type) {
-		return VALUE_TYPES.get(type) == Shape.PLAIN;
+		try {
+			return VALUE_TYPES.get(type) == Shape.PLAIN;
+		} catch (LinkageError | SecurityException unavailable) {
+			// An optional driver type can be absent from a public method signature. A failed inspection
+			// cannot prove a class plain. Only an actual value inside a managed callback needs the guard.
+			return false;
+		}
 	}
 
 	/** Flat containers of plain values need no identity tables. Nested graphs use the cycle-aware traversal. */

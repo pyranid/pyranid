@@ -8,6 +8,8 @@ Before cutting a release, run the [development verification checks](CONTRIBUTING
 
 At the start of each release cycle, set `japicmp.baseline.version` in `pom.xml` to the most recent published release. Remove exclusions for APIs already absent from that baseline. Run `mvn verify` against the new baseline before changing public APIs, so compatibility checks also protect APIs introduced in the previous release.
 
+Once the comparison baseline advances past 4.9.0, remove the five japicmp exclusions for the generic return types on `StatementContext.Builder` and run the strict comparison again.
+
 To verify the release profile without signing or uploading artifacts:
 
 ```bash
@@ -32,6 +34,10 @@ record the reproducible-build timestamp. The user handles Git commits and stagin
 - Verify the website and the README installation examples against the final Maven coordinates.
   Regenerate `public/llms-full.txt` with the website build. Verify internal links and downloaded
   examples, including the SQLite migration example that accompanies the 4.9.0 recipe.
+  Check each link in README and COMPATIBILITY against the matching release candidate, including its
+  fragment. Verify site anchors such as `/docs/resultset-mapping#reading-a-cursor-valued-column`
+  against the rendered site and Javadoc member anchors against the generated API pages. Release the
+  matching site revision with the Maven artifacts and repeat the link check against the deployed site.
 - Inspect the exact candidate's library, sources and Javadoc JARs. The core Javadoc should include
   `Row`, `RowMapper`, the new `Query` overloads, `TransactionRetryResult.getCompletion()`, and the
   SQL-array factory and accessor. Verify links to external APIs and annotation definitions.

@@ -533,6 +533,7 @@ class ParameterMetadataSafetyTests {
 			});
 			this.connection = proxy(Connection.class, (method, args) -> {
 				switch (method.getName()) {
+					case "isWrapperFor": return false;
 					case "getAutoCommit": return this.autoCommit;
 					case "prepareStatement": return prepared[0];
 					case "setSavepoint":
