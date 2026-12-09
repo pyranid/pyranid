@@ -82,7 +82,11 @@ final class PyranidRawConnection implements Connection {
 	private @Nullable Statement borrowedStatement;
 	private boolean cursorStatementKnown;
 	private GuardedJdbcValue.@Nullable TypeMap typeMap;
-	private final Map<GuardedJdbcValue, Object> activeViews = new java.util.WeakHashMap<>();
+	// The first borrowed view refers to a cursor or statement that the callback already retains.
+	// Keep additional views weak so the callback can drop them as it runs.
+	private @Nullable GuardedJdbcValue firstBorrowedView;
+	private @Nullable Object firstBorrowedTarget;
+	private @Nullable Map<GuardedJdbcValue, Object> activeViews;
 	private @Nullable StatementContext<?> bindingContext;
 	private @Nullable PreparedStatement delegatedBindingStatement;
 	private @Nullable Map<Object, BindingResource<?>> bindingResources;
@@ -138,7 +142,9 @@ final class PyranidRawConnection implements Connection {
 				lock.unlock();
 			}
 		}
-		this.activeViews.clear();
+		this.firstBorrowedView = null;
+		this.firstBorrowedTarget = null;
+		this.activeViews = null;
 		this.bindingContext = null;
 		this.delegatedBindingStatement = null;
 		this.bindingResources = null;
@@ -191,7 +197,7 @@ final class PyranidRawConnection implements Connection {
 
 	boolean registerBuiltInArrayCleanup(GuardedJdbcValue view, StatementContext<?> context) {
 		if (this.bindingContext != context || this.bindingResources == null) return false;
-		BindingResource<?> resource = this.bindingResources.get(this.activeViews.get(view));
+		BindingResource<?> resource = this.bindingResources.get(findViewTarget(view));
 		if (resource == null) return false;
 		// A forwarding statement may return this binding callback's connection to the default binder. Let its
 		// normal cleanup order free outer arrays before their elements, without queuing a scoped view.
@@ -798,12 +804,23 @@ final class PyranidRawConnection implements Connection {
 
 	void retain(GuardedJdbcValue view, Object nativeValue) {
 		assertUsable();
+		if (this.firstBorrowedView == null && (nativeValue == this.borrowedCursor || nativeValue == this.borrowedStatement)) {
+			this.firstBorrowedView = view;
+			this.firstBorrowedTarget = nativeValue;
+			return;
+		}
+		if (this.activeViews == null) this.activeViews = new WeakHashMap<>();
 		this.activeViews.put(view, nativeValue);
 	}
 
 	Object nativeValue(GuardedJdbcValue view) {
 		assertUsable();
-		return requireNonNull(this.activeViews.get(view));
+		return requireNonNull(findViewTarget(view));
+	}
+
+	private @Nullable Object findViewTarget(GuardedJdbcValue view) {
+		if (view == this.firstBorrowedView) return this.firstBorrowedTarget;
+		return this.activeViews == null ? null : this.activeViews.get(view);
 	}
 
 	void assertUsable() {

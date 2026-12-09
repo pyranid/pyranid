@@ -30,6 +30,8 @@ All notable changes to Pyranid will be documented in this file.
 ### Changed
 
 - The default `InstanceProvider` caches each record type's canonical constructor across rows.
+- Custom row mappers can read a borrowed JDBC cursor without allocating a view-tracking map for each row. Additional JDBC views are tracked on demand and still expire when the callback returns.
+- Common indexed scalar getters on borrowed result sets call the driver directly after checking the callback's lifetime and thread.
 - When fetching SQLite rows as maps, the default mapper reuses validated column labels and column readers within a managed query. For native Xerial metadata it can reuse a reader while the storage class stays the same. It checks the JDBC type and type name when the storage class changes or could represent either a BLOB or SQL NULL.
 - When fetching DuckDB rows as maps, the default mapper reuses validated column labels and column readers within a managed query while its native result metadata stays the same.
 - Binding ordinary scalar fields in a DuckDB SQL STRUCT skips parsing the field declaration. Timestamp values still use the declared type to select the correct time zone conversion.

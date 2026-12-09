@@ -47,6 +47,32 @@ final class GuardedJdbcValue implements InvocationHandler {
 	private static final Class<?>[] JDBC_TYPES = { Connection.class, CallableStatement.class, PreparedStatement.class,
 			Statement.class, ResultSet.class, ResultSetMetaData.class, ParameterMetaData.class, DatabaseMetaData.class,
 			Array.class, Struct.class, Ref.class, NClob.class, Clob.class, Blob.class, SQLXML.class, java.sql.Wrapper.class };
+
+	// These exact overloads consume a column index and return plain values.
+	private static final Map<Method, IndexedResultSetGetter> INDEXED_RESULT_SET_GETTERS = Map.of(
+			indexedGetter("getBoolean"), ResultSet::getBoolean,
+			indexedGetter("getByte"), ResultSet::getByte,
+			indexedGetter("getShort"), ResultSet::getShort,
+			indexedGetter("getInt"), ResultSet::getInt,
+			indexedGetter("getLong"), ResultSet::getLong,
+			indexedGetter("getFloat"), ResultSet::getFloat,
+			indexedGetter("getDouble"), ResultSet::getDouble,
+			indexedGetter("getString"), ResultSet::getString,
+			indexedGetter("getBytes"), ResultSet::getBytes);
+
+	@FunctionalInterface
+	private interface IndexedResultSetGetter {
+		@Nullable Object read(ResultSet rows, int index) throws SQLException;
+	}
+
+	private static Method indexedGetter(String name) {
+		try {
+			return ResultSet.class.getMethod(name, int.class);
+		} catch (NoSuchMethodException failure) {
+			throw new ExceptionInInitializerError(failure);
+		}
+	}
+
 	private final @Nullable PyranidRawConnection scope;
 	private final @Nullable Object mappedTarget;
 	// Also available after a callback releases its target.
@@ -522,6 +548,12 @@ final class GuardedJdbcValue implements InvocationHandler {
 		}
 		if (!method.getDeclaringClass().isAssignableFrom(this.viewType))
 			throw new SQLException("Method does not belong to the guarded JDBC interface");
+		if (this.borrowed && this.scope != null && this.viewType == ResultSet.class
+				&& args != null && args.length == 1 && args[0] instanceof Integer index) {
+			IndexedResultSetGetter getter = INDEXED_RESULT_SET_GETTERS.get(method);
+			if (getter != null)
+				return getter.read((ResultSet) target(), index);
+		}
 		String name = method.getName();
 		if (this.cancellation != null && name.equals("cancel") && method.getParameterCount() == 0) {
 			this.cancellation.cancel();

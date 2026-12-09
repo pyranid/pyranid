@@ -7,7 +7,9 @@ package com.pyranid;
 
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Wrapper;
@@ -322,6 +324,28 @@ class GuardedJdbcValueTests {
 
 	private static <T> T stub(Class<T> api, java.lang.reflect.InvocationHandler handler) {
 		return api.cast(java.lang.reflect.Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, handler));
+	}
+
+	@Test
+	void indexedGetterDispatchRespectsTheDeclaredOverload() throws Throwable {
+		var indexGetter = ResultSet.class.getMethod("getString", int.class);
+		var labelGetter = ResultSet.class.getMethod("getString", String.class);
+		ResultSet rows = stub(ResultSet.class, (proxy, method, args) -> {
+			if (method.equals(indexGetter)) return "index " + args[0];
+			if (method.equals(labelGetter)) return "label " + args[0];
+			throw new AssertionError(method);
+		});
+		var scope = new PyranidRawConnection(connectionWithTypeMap(Map.of()));
+		try {
+			ResultSet cursor = scope.guardCallback(ResultSet.class, rows);
+			assertEquals("index 1", cursor.getString(1));
+			assertEquals("label 1", cursor.getString("1"));
+			var handler = Proxy.getInvocationHandler(cursor);
+			assertThrows(IllegalArgumentException.class, () -> handler.invoke(cursor, labelGetter, new Object[]{1}));
+			assertEquals("index 1", handler.invoke(cursor, indexGetter, new Object[]{(byte) 1}));
+		} finally {
+			scope.release();
+		}
 	}
 
 	@Test

@@ -149,6 +149,83 @@ class StatementCallbackGuardTests {
 	}
 
 	@Test
+	void cursorStatementAndArrayViewsExpireBetweenProjectedRows() {
+		record Views(ResultSet cursor, Statement statement, Array array) {
+			void assertExpired() {
+				assertThrows(IllegalStateException.class, () -> cursor.getInt(1));
+				assertThrows(IllegalStateException.class, statement::getQueryTimeout);
+				assertThrows(IllegalStateException.class, array::getArray);
+			}
+		}
+		var retained = new ArrayList<Views>();
+		String sql = "SELECT n, CAST(ARRAY[n, n + 1] AS INTEGER ARRAY) FROM (VALUES (4), (6)) AS numbers(n) ORDER BY n";
+		assertEquals(List.of(4, 6), database().query(sql).fetchList(row -> {
+			if (!retained.isEmpty()) retained.get(0).assertExpired();
+			ResultSet cursor = row.resultSet();
+			Statement statement = cursor.getStatement();
+			Array array = cursor.getArray(2);
+			retained.add(new Views(cursor, statement, array));
+			int value = cursor.getInt(1);
+			assertEquals(0, statement.getQueryTimeout());
+			assertThrows(IllegalStateException.class, statement::close);
+			try {
+				assertArrayEquals(new Object[]{value, value + 1}, (Object[]) array.getArray());
+				try (ResultSet elements = array.getResultSet()) {
+					assertTrue(elements.next());
+					assertEquals(value, elements.getInt(2));
+				}
+			} finally {
+				array.free();
+			}
+			return Optional.of(value);
+		}));
+		retained.get(1).assertExpired();
+	}
+
+	@Test
+	void borrowedScalarGettersKeepTheDriversIndexedAndLabeledReadSemantics() {
+		String sql = """
+				SELECT * FROM (VALUES (
+					TRUE, CAST(7 AS TINYINT), CAST(320 AS SMALLINT), 42000, CAST(42000000000 AS BIGINT),
+					1.25, -12.5, 'value', X'0123', CAST(NULL AS INTEGER), CAST(NULL AS VARCHAR(16)),
+					CAST(NULL AS VARBINARY(16))
+				)) AS sample(flag, tiny, small, qty, big, fraction, decimal_value, label, payload, null_int, null_text, null_bytes)
+				""";
+		assertEquals(Optional.of("value"), database().query(sql).fetchObject(row -> {
+			ResultSet rows = row.resultSet();
+			assertTrue(rows.getBoolean(1));
+			assertEquals((byte) 7, rows.getByte(2));
+			assertEquals((short) 320, rows.getShort(3));
+			assertEquals(42000, rows.getInt(4));
+			assertEquals(42_000_000_000L, rows.getLong(5));
+			assertEquals(1.25f, rows.getFloat(6));
+			assertEquals(-12.5, rows.getDouble(7));
+			assertEquals("value", rows.getString(8));
+			assertArrayEquals(new byte[]{1, 0x23}, rows.getBytes(9));
+			assertFalse(rows.wasNull());
+
+			assertEquals(rows.getInt(4), rows.getInt("qty"));
+			assertEquals(rows.getString(8), rows.getString("label"));
+			assertArrayEquals(rows.getBytes(9), rows.getBytes("payload"));
+
+			assertEquals(0, rows.getInt(10));
+			assertTrue(rows.wasNull());
+			assertNull(rows.getString(11));
+			assertTrue(rows.wasNull());
+			assertNull(rows.getBytes(12));
+			assertTrue(rows.wasNull());
+
+			assertThrows(SQLException.class, () -> rows.getInt(0));
+			SQLException indexed = assertThrows(SQLException.class, () -> rows.getInt(8));
+			SQLException labeled = assertThrows(SQLException.class, () -> rows.getInt("label"));
+			assertEquals(labeled.getSQLState(), indexed.getSQLState());
+			assertEquals("value", rows.getString(8));
+			assertFalse(rows.wasNull());
+			return Optional.of(rows.getString(8));
+		}));
+	}
+
+	@Test
 	void rowCursorIsThreadConfinedAndExpiresWhenTheMapperThrows() {
 		Database db = database();
 		var retained = new AtomicReference<ResultSet>();
