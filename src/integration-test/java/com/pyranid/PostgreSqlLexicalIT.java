@@ -60,6 +60,18 @@ class PostgreSqlLexicalIT {
 	}
 
 	@Test
+	void namedIndexesAndNativeSlicesKeepTheirValues() {
+		String sql = "SELECT array_to_string(items[lo:hi], ',') || ';' || items /* index */ [:idx] "
+				+ "|| ';' || array_to_string(items[: hi], ',') || ';' || array_to_string(items[:lo : :end], ',') "
+				+ "FROM (VALUES (ARRAY[11,22,33,44], 2, 3)) AS t(items, lo, hi) WHERE hi = :hi";
+		for (int capacity : new int[]{0, 16}) {
+			Database database = Database.with(source(), DatabaseType.POSTGRESQL).parsedSqlCacheCapacity(capacity).build();
+			assertEquals("22,33;44;11,22,33;33,44", database.query(sql)
+					.bind("idx", 4).bind("lo", 3).bind("end", 4).bind("hi", 3).fetchObject(String.class).orElseThrow());
+		}
+	}
+
+	@Test
 	void nestedArrayConstructorBindsEachElementByName() {
 		Database database = Database.with(source(), DatabaseType.POSTGRESQL).build();
 		assertArrayEquals(new Integer[][]{{11, 12}, {21, 22}},

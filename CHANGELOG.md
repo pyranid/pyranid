@@ -30,7 +30,9 @@ All notable changes to Pyranid will be documented in this file.
 ### Changed
 
 - The default `InstanceProvider` caches each record type's canonical constructor across rows.
-- When fetching SQLite rows as maps, the default mapper reuses column readers within a query and checks each row's JDBC type and type name before reuse.
+- When fetching SQLite rows as maps, the default mapper reuses validated column labels and column readers within a managed query. For native Xerial metadata it can reuse a reader while the storage class stays the same. It checks the JDBC type and type name when the storage class changes or could represent either a BLOB or SQL NULL.
+- When fetching DuckDB rows as maps, the default mapper reuses validated column labels and column readers within a managed query while its native result metadata stays the same.
+- Binding ordinary scalar fields in a DuckDB SQL STRUCT skips parsing the field declaration. Timestamp values still use the declared type to select the correct time zone conversion.
 - Mapped JDBC views preserve driver text, so pgjdbc can bind a mapped array on plain JDBC or a typed raw connection. Ordinary `RowId` values retain their native representation. When a mapped value does not fit a property, its diagnostic identifies the JDBC view and the driver class. [Upgrade notes](COMPATIBILITY.md#behavior-changes-in-4100)
 - Guarded JDBC access now covers statement customization, binding, row and column mapping, and database metadata reads, including nested JDBC objects. Built-in mapping rejects live cursor results. Use a row mapper to read them within the callback. When a connection type map maps a name to a `SQLData` class or an Oracle factory, built-in mapping and guarded callbacks refuse values the driver might convert with it, such as structured, distinct and `REF` columns, columns whose type name matches a map key, and elements of SQL arrays of those types. A returned `java.sql.Array` is also refused if its elements are arrays. Read them through a typed raw connection, for example `useRawConnection(OracleConnection.class, callback)`. [Upgrade notes](COMPATIBILITY.md#behavior-changes-in-4100)
 - `useRawConnection(Connection.class, callback)` now supplies the same guarded JDBC handle as `useRawConnection(callback)`. To obtain an unguarded driver connection, pass the driver-specific connection type explicitly. [Upgrade notes](COMPATIBILITY.md#behavior-changes-in-4100)
@@ -44,11 +46,14 @@ All notable changes to Pyranid will be documented in this file.
 
 ### Fixed
 
+- SQLite record, bean and scalar mappings now follow the current row’s storage class. Previously, row order could turn a BLOB in a `DATETIME` column into an epoch timestamp or allow an oversized BLOB through the configured materialization limit.
+- SQLite built-in mapping now checks each row against the connection's configured JDBC type converters. A later row can have a different SQL type name from the first row in the same column.
 - Calling `parallel()` on the stream supplied to a transactional `fetchStream` callback keeps JDBC cursor traversal on the opening thread. Previously, a worker could exhaust the cursor and cause the transaction to roll back.
 - SQLite line comments now extend through a bare carriage return to the next line feed or end of input. PostgreSQL queries can use qualified JSON operators such as `OPERATOR(pg_catalog.?)` with named parameters.
 - PostgreSQL multidimensional array constructors such as `ARRAY[[:a, :b], [:c, :d]]` now recognize named parameters in each dimension.
+- PostgreSQL array slices such as `items[lo:hi]` preserve both SQL bounds, and a comment before `[:idx]` preserves the bound index. Use `items[: hi]` for a slice with an omitted lower bound.
 - Rolling back to or releasing a savepoint created by a different Pyranid transaction now throws `IllegalArgumentException` before reaching JDBC. On SQLite, a matching savepoint name could previously undo writes or release a savepoint in the current transaction.
-- Direct calls to the default `ResultSetMapper.map(...)` now check the current schema for each record or bean row. Previously, SQLite could reuse the same cursor for a second query with reordered columns and silently assign values to the wrong properties. Managed queries reuse the schema within each execution.
+- Direct calls to the default `ResultSetMapper.map(...)` now check the current schema for each record or bean row. Previously, SQLite could reuse the same cursor for a second query with reordered columns and silently assign values to the wrong properties.
 - If the driver throws while closing a guarded statement created in a raw JDBC or metadata callback, a later `close()` on the same view reports the earlier failure. Pyranid calls the driver's `close()` only once because the driver may already have recycled the statement.
 - Mapping materialized SQL arrays with plain element types, such as PostgreSQL integer arrays, skips per-element JDBC checks and temporary identity tables. Plain scalar elements in typed list and array mappings also skip the callback-context lookup.
 - Reading DuckDB maps with short lists of ordinary values avoids allocating identity tables per row. Larger nested containers, cycles, and JDBC handles still use the full traversal.

@@ -26,7 +26,9 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.IdentityHashMap;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -45,7 +47,8 @@ final class StatementExecution {
 	private boolean closed;
 	private GuardedJdbcValue.@Nullable TypeMap typeMap;
 	private @Nullable ResultSet activeRows;
-	private DefaultResultSetMapper.SqliteMapColumn @Nullable [] sqliteMapColumns;
+	private DefaultResultSetMapper.MapColumn @Nullable [] mapColumns;
+	private @Nullable MapLabels mapLabels;
 	private @Nullable SchemaSignature schemaSignature;
 	private boolean mappedColumnsChecked;
 	private Connection connection;
@@ -153,20 +156,38 @@ final class StatementExecution {
 		boolean hasRow = rows.next();
 		if (hasRow) {
 			if (this.typeMap == null) this.typeMap = GuardedJdbcValue.configuredTypeMap(this.connection);
+			// A single SQLite expression can acquire a type named by the connection's map on a later row.
+			if (this.mappedColumnsChecked && (this.activeRows != rows || this.context.getDatabaseDialect() instanceof SqliteDialect))
+				this.mappedColumnsChecked = false;
 			if (this.activeRows != rows) {
 				this.activeRows = rows;
-				this.sqliteMapColumns = null;
+				this.mapColumns = null;
+				this.mapLabels = null;
 				this.schemaSignature = null;
-				this.mappedColumnsChecked = false;
 			}
 		}
 		return hasRow;
 	}
 
-	DefaultResultSetMapper.SqliteMapColumn[] sqliteMapColumns(int columnCount) {
-		if (this.sqliteMapColumns == null || this.sqliteMapColumns.length != columnCount)
-			this.sqliteMapColumns = new DefaultResultSetMapper.SqliteMapColumn[columnCount];
-		return this.sqliteMapColumns;
+	DefaultResultSetMapper.MapColumn[] mapColumns(int columnCount) {
+		if (this.mapColumns == null || this.mapColumns.length != columnCount)
+			this.mapColumns = new DefaultResultSetMapper.MapColumn[columnCount];
+		return this.mapColumns;
+	}
+
+	private record MapLabels(DefaultResultSetMapper mapper, ResultSetMetaData metadata,
+			DefaultResultSetMapper.MapLabel[] columns) {}
+
+	DefaultResultSetMapper.MapLabel @Nullable [] mapLabels(DefaultResultSetMapper mapper,
+			ResultSetMetaData metadata, int columnCount) {
+		MapLabels cached = this.mapLabels;
+		return cached != null && cached.mapper() == mapper && cached.metadata() == metadata
+				&& cached.columns().length == columnCount ? cached.columns() : null;
+	}
+
+	void cacheMapLabels(DefaultResultSetMapper mapper, ResultSetMetaData metadata,
+			DefaultResultSetMapper.MapLabel[] columns) {
+		this.mapLabels = new MapLabels(mapper, metadata, columns);
 	}
 
 	void checkMappedColumns(ResultSet rows) throws SQLException {
@@ -181,12 +202,78 @@ final class StatementExecution {
 		return this.activeRows == rows && this.context.getDatabaseDialect() == context.getDatabaseDialect();
 	}
 
-	private record SchemaSignature(DefaultResultSetMapper mapper, String value) {}
+	private record SchemaSignature(DefaultResultSetMapper mapper, String value, @Nullable SqliteRowShape sqliteShape) {}
 
-	String schemaSignatureFor(DefaultResultSetMapper mapper, StatementContext<?> context, ResultSetMetaData metadata)
-			throws SQLException {
-		if (this.schemaSignature == null || this.schemaSignature.mapper() != mapper)
-			this.schemaSignature = new SchemaSignature(mapper, mapper.schemaSignatureFor(context, metadata));
+	// Within one native Xerial projection the declaration is fixed, but the JDBC type and type name
+	// also depend on the current value. getColumnClassName reads the storage class directly and
+	// distinguishes small and large integers. Xerial reports Object for both NULL and BLOB, so read
+	// the actual JDBC metadata for those and for any unrecognized driver representation.
+	private record SqliteRowShape(ResultSetMetaData metadata, String[] knownClasses, int[] jdbcTypes,
+			String[] typeNames, @Nullable Class<?> stableResultType) {
+		private static final Set<String> PLAIN_DECLARATIONS = Set.of("INTEGER", "FLOAT", "TEXT", "BLOB",
+				"NUMERIC", "REAL", "BOOLEAN");
+
+		static SqliteRowShape read(ResultSetMetaData metadata, DefaultResultSetMapper mapper,
+				@Nullable Class<?> resultType) throws SQLException {
+			int count = metadata.getColumnCount();
+			String[] knownClasses = new String[count];
+			int[] jdbcTypes = new int[count];
+			String[] typeNames = new String[count];
+			for (int i = 0; i < count; i++) {
+				knownClasses[i] = knownSqliteColumnClass(metadata, i + 1);
+				jdbcTypes[i] = metadata.getColumnType(i + 1);
+				typeNames[i] = metadata.getColumnTypeName(i + 1);
+			}
+			// Xerial reports a fixed declaration or infers one from the storage class. These
+			// names can never select a temporal reader or CLOB conversion on a later row.
+			for (String name : typeNames) {
+				if (name == null || !PLAIN_DECLARATIONS.contains(name)) {
+					resultType = null;
+					break;
+				}
+			}
+			if (resultType != null && !mapper.hasPlainSqliteProperties(resultType)) resultType = null;
+			return new SqliteRowShape(metadata, knownClasses, jdbcTypes, typeNames, resultType);
+		}
+
+		boolean matches(ResultSetMetaData metadata, @Nullable Class<?> resultType) throws SQLException {
+			if (this.metadata != metadata) return false;
+			if (resultType != null && this.stableResultType == resultType) return true;
+			for (int i = 0; i < this.jdbcTypes.length; i++) {
+				String className = knownSqliteColumnClass(metadata, i + 1);
+				if (className != null && className.equals(this.knownClasses[i])) continue;
+				if (this.jdbcTypes[i] != metadata.getColumnType(i + 1)
+						|| !Objects.equals(this.typeNames[i], metadata.getColumnTypeName(i + 1))) return false;
+				// A NULL in a declared column often has the same JDBC type and declaration as the
+				// preceding value. Keep the plan and the last unambiguous class for the next row.
+				if (className != null) this.knownClasses[i] = className;
+			}
+			return true;
+		}
+	}
+
+	/** Only on native Xerial metadata. NULL and BLOB both report Object and need the full type check. */
+	static @Nullable String knownSqliteColumnClass(ResultSetMetaData metadata, int column) throws SQLException {
+		String className = metadata.getColumnClassName(column);
+		if ("java.lang.Integer".equals(className) || "java.lang.Long".equals(className)
+				|| "java.lang.Double".equals(className) || "java.lang.String".equals(className)) return className;
+		return null;
+	}
+
+	String schemaSignatureFor(DefaultResultSetMapper mapper, StatementContext<?> context,
+			ResultSetMetaData metadata, @Nullable Class<?> resultType) throws SQLException {
+		SqliteRowShape sqliteShape = null;
+		if (context.getDatabaseDialect() instanceof SqliteDialect) {
+			if (mapper.getClass() != DefaultResultSetMapper.class
+					|| !metadata.getClass().getName().equals("org.sqlite.jdbc4.JDBC4ResultSet"))
+				return mapper.schemaSignatureFor(context, metadata);
+			if (this.schemaSignature != null && this.schemaSignature.mapper() == mapper
+					&& this.schemaSignature.sqliteShape().matches(metadata, resultType)) return this.schemaSignature.value();
+			sqliteShape = SqliteRowShape.read(metadata, mapper, resultType);
+		} else if (this.schemaSignature != null && this.schemaSignature.mapper() == mapper) {
+			return this.schemaSignature.value();
+		}
+		this.schemaSignature = new SchemaSignature(mapper, mapper.schemaSignatureFor(context, metadata), sqliteShape);
 		return this.schemaSignature.value();
 	}
 
@@ -292,7 +379,8 @@ final class StatementExecution {
 		assertCloseThread();
 		this.closed = true;
 		this.activeRows = null;
-		this.sqliteMapColumns = null;
+		this.mapColumns = null;
+		this.mapLabels = null;
 		this.schemaSignature = null;
 		try {
 			if (this.connection != null && this.transaction.isEmpty()) {

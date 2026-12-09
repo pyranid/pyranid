@@ -169,6 +169,10 @@ final class DuckDbDialect extends GenericDialect {
 		requireNonNull(attribute);
 		requireNonNull(timeZone);
 
+		// Only instant-bearing values need the declared field type to choose a timestamp conversion.
+		if (!(attribute instanceof Instant || attribute instanceof OffsetDateTime))
+			return normalizeContainerElement(null, null, attribute, timeZone);
+
 		String attributeTypeName = structAttributeTypeName(typeName, attributeIndex);
 		String targetDescription = attributeTypeName == null
 				? format("attribute %s of STRUCT type '%s'", attributeIndex + 1, typeName)

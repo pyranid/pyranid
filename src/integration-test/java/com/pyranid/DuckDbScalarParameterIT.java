@@ -11,6 +11,11 @@ import org.junit.jupiter.api.io.TempDir;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -20,6 +25,34 @@ import static org.junit.jupiter.api.Assertions.*;
 class DuckDbScalarParameterIT {
 	@TempDir Path directory;
 	public record Payload(BigDecimal amount, String letter) {}
+
+	@Test
+	void sqlArrayOfStructsPreservesScalarAndTemporalFieldConversions() {
+		ZoneId timeZone = ZoneId.of("Asia/Tokyo");
+		Database database = Database.with(dataSource("struct_fields"), DatabaseType.DUCK_DB).timeZone(timeZone).build();
+		String type = "STRUCT(\"quantity, units\" INTEGER, label VARCHAR, local_stamp TIMESTAMP, "
+				+ "absolute_stamp TIMESTAMPTZ, amount HUGEINT, clock TIMETZ)";
+		Instant first = Instant.parse("2026-08-29T14:30:15.123456Z");
+		Instant second = first.plusSeconds(30);
+		BigInteger amount = new BigInteger("9223372036854775808");
+		OffsetTime clock = OffsetTime.parse("10:30:15-04:00");
+		var parameters = List.of(
+				Parameters.sqlStructOf(type, List.of(7, "one", first, OffsetDateTime.parse("2026-08-29T16:30:15.123456+02:00"), amount, clock)),
+				Parameters.sqlStructOf(type, new Object[]{12, null, second, second, amount.negate(), clock}));
+
+		record Fields(Integer quantity, String label, LocalDateTime localStamp, Instant absoluteStamp,
+		              BigInteger amount, OffsetTime clock) {}
+		List<Fields> fields = database.query("""
+				SELECT payload."quantity, units" AS quantity, payload.label, payload.local_stamp, payload.absolute_stamp,
+				       payload.amount, payload.clock
+				FROM UNNEST(:rows) WITH ORDINALITY AS input(payload, position)
+				ORDER BY position
+				""").bind("rows", Parameters.sqlArrayOf(type, parameters)).fetchList(Fields.class);
+
+		assertEquals(2, fields.size());
+		assertEquals(new Fields(7, "one", LocalDateTime.ofInstant(first, timeZone), first, amount, clock), fields.get(0));
+		assertEquals(new Fields(12, null, LocalDateTime.ofInstant(second, timeZone), second, amount.negate(), clock), fields.get(1));
+	}
 
 	@Test
 	void characterValuesBindAsTextInScalarQueriesPredicatesAndPrimitiveInLists() {
@@ -103,7 +136,10 @@ class DuckDbScalarParameterIT {
 	}
 
 	private Database database(String name) {
-		return Database.with(new AbstractPortableJdbcIntegrationTests.DriverManagerDataSource("jdbc:duckdb:" + directory.resolve(name + ".duckdb"), null, null),
-				DatabaseType.DUCK_DB).build();
+		return Database.with(dataSource(name), DatabaseType.DUCK_DB).build();
+	}
+
+	private AbstractPortableJdbcIntegrationTests.DriverManagerDataSource dataSource(String name) {
+		return new AbstractPortableJdbcIntegrationTests.DriverManagerDataSource("jdbc:duckdb:" + directory.resolve(name + ".duckdb"), null, null);
 	}
 }

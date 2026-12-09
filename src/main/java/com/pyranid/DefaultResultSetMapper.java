@@ -722,38 +722,59 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		Throwable mappingFailure = null;
 		try {
 			int columnCount = resultSetMetaData.getColumnCount();
-			// Xerial can report a different storage class on each row. Keep the native metadata fast path
-			// through pools that forward it, and leave application-defined metadata accessors alone.
-			StatementExecution execution = getPlanCachingEnabled() && statementContext.getDatabaseDialect() instanceof SqliteDialect
-					&& resultSetMetaData.getClass().getName().equals("org.sqlite.jdbc4.JDBC4ResultSet")
+			DatabaseDialect dialect = statementContext.getDatabaseDialect();
+			boolean defaultMapper = getClass() == DefaultResultSetMapper.class;
+			String metadataClass = resultSetMetaData.getClass().getName();
+			// Native DuckDB metadata describes a fixed projection. Native SQLite metadata also
+			// describes the current value, so its reader selection needs a per-row storage check.
+			boolean sqlite = dialect instanceof SqliteDialect && metadataClass.equals("org.sqlite.jdbc4.JDBC4ResultSet");
+			boolean duckDb = defaultMapper && dialect instanceof DuckDbDialect && metadataClass.equals("org.duckdb.DuckDBResultSetMetaData");
+			StatementExecution execution = getPlanCachingEnabled() && (sqlite || duckDb)
 					? JdbcCallbackContext.currentForRows(statementContext, resultSet) : null;
-			SqliteMapColumn[] columns = execution == null ? null : execution.sqliteMapColumns(columnCount);
+			MapColumn[] columns = execution == null ? null : execution.mapColumns(columnCount);
 			Map<String, Object> row = new LinkedHashMap<>(columnCount);
-			Map<String, String> normalizedLabelsToRawLabels = new HashMap<>(columnCount);
+			// A subclass can compute labels differently on each row. Only the built-in normalizer
+			// can reuse labels from a complete, successful row on the same native metadata.
+			boolean cacheLabels = execution != null && defaultMapper;
+			MapLabel[] labels = cacheLabels ? execution.mapLabels(this, resultSetMetaData, columnCount) : null;
+			Map<String, String> normalizedLabelsToRawLabels = labels == null ? new HashMap<>(columnCount) : null;
+			MapLabel[] newLabels = cacheLabels && labels == null ? new MapLabel[columnCount] : null;
 
 			for (int i = 1; i <= columnCount; i++) {
-				String rawLabel = resultSetMetaData.getColumnLabel(i);
-				String label = normalizeColumnLabel(rawLabel);
-				String previousRawLabel = normalizedLabelsToRawLabels.putIfAbsent(label, rawLabel);
+				MapLabel cached = labels == null ? null : labels[i - 1];
+				String rawLabel = null;
+				String label;
+				if (cached == null) {
+					rawLabel = resultSetMetaData.getColumnLabel(i);
+					label = normalizeColumnLabel(rawLabel);
+					String previousRawLabel = normalizedLabelsToRawLabels.putIfAbsent(label, rawLabel);
+					if (previousRawLabel != null)
+						throw new DatabaseException(format(
+								"Duplicate column label '%s' (normalized from '%s' and '%s'); use column aliases to disambiguate.",
+								label, previousRawLabel, rawLabel));
+					if (newLabels != null) {
+						cached = new MapLabel(label, "column '" + rawLabel + "'");
+						newLabels[i - 1] = cached;
+					}
+				} else {
+					label = cached.key();
+				}
 
-				if (previousRawLabel != null)
-					throw new DatabaseException(format(
-							"Duplicate column label '%s' (normalized from '%s' and '%s'); use column aliases to disambiguate.",
-							label, previousRawLabel, rawLabel));
-
-				SqliteMapColumn column = columns == null ? null : sqliteMapColumn(columns, resultSetMetaData, statementContext, i);
+				MapColumn column = columns == null ? null : mapColumn(columns, resultSetMetaData, statementContext, i, sqlite);
 				Object columnValue = column == null
 						? extractColumnValue(resultSetMetaData, statementContext, resultSet, i, resources).orElse(null)
 						: readColumn(column.reader(), resultSet, statementContext, i, resources);
 
 				// Apply dialect normalization before restricting JDBC handles returned as column values.
 				if (columnValue != null)
-					columnValue = resources.mappedValue(resources.nativeValue(columnValue, statementContext.getDatabaseDialect(),
-							column == null ? resultSetMetaData.getColumnType(i) : column.jdbcType(), "column '" + rawLabel + "'"));
+					columnValue = resources.mappedValue(resources.nativeValue(columnValue, dialect,
+							column == null ? resultSetMetaData.getColumnType(i) : column.jdbcType(),
+							cached == null ? "column '" + rawLabel + "'" : cached.location()));
 
 				row.put(label, columnValue);
 			}
 
+			if (newLabels != null) execution.cacheMapLabels(this, resultSetMetaData, newLabels);
 			return row;
 		} catch (Throwable failure) {
 			mappingFailure = failure;
@@ -784,7 +805,12 @@ class DefaultResultSetMapper implements ResultSetMapper {
 			if (standardTypeResult.isStandardType()) return standardTypeResult.getValue();
 
 			// Otherwise, use a per-schema row plan
-			String schemaSignature = getPlanCachingEnabled() ? schemaSignatureFor(statementContext, resultSet, resultSetMetaData) : "";
+			String schemaSignature = "";
+			if (getPlanCachingEnabled()) {
+				schemaSignature = getClass() == DefaultResultSetMapper.class
+						? rowPlanSignature(statementContext, resultSet, resultSetMetaData, resultSetRowType)
+						: schemaSignatureFor(statementContext, resultSet, resultSetMetaData);
+			}
 			RowPlan<T> plan = buildPlan(statementContext, resultSet, resultSetRowType, instanceProvider, resultSetMetaData, schemaSignature);
 			RowReadScope reads = plan.hasFanOut ? new RowReadScope(resultSet, statementContext, plan, resources) : null;
 
@@ -913,11 +939,29 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		requireNonNull(resultSet);
 		requireNonNull(resultSetMetaData);
 
+		return rowPlanSignature(statementContext, resultSet, resultSetMetaData, null);
+	}
+
+	// With a plain SQLite declaration these targets use getObject and never need binary LOB
+	// materialization. Keep callbacks and other targets on the live JDBC metadata path.
+	private static final Set<Class<?>> PLAIN_SQLITE_PROPERTY_TYPES = Set.of(Byte.class, Short.class,
+			Integer.class, Long.class, Float.class, Double.class, String.class, Boolean.class, Character.class);
+
+	boolean hasPlainSqliteProperties(Class<?> resultType) {
+		if (!this.customColumnMappers.isEmpty()) return false;
+		for (TargetType property : this.rowTypeMetadata.get(resultType).propertyTargetTypes.values()) {
+			if (!PLAIN_SQLITE_PROPERTY_TYPES.contains(boxedClass(property.getRawClass()))) return false;
+		}
+		return true;
+	}
+
+	private String rowPlanSignature(StatementContext<?> statementContext, ResultSet resultSet, ResultSetMetaData resultSetMetaData,
+			@Nullable Class<?> resultType) throws SQLException {
 		// Drivers may reuse a cursor and its metadata for a different SQL statement. Only the execution
 		// that stepped this cursor can tell us its signature is still current.
 		StatementExecution execution = JdbcCallbackContext.currentForRows(statementContext, resultSet);
 		return execution == null ? schemaSignatureFor(statementContext, resultSetMetaData)
-				: execution.schemaSignatureFor(this, statementContext, resultSetMetaData);
+				: execution.schemaSignatureFor(this, statementContext, resultSetMetaData, resultType);
 	}
 
 	@NonNull
@@ -1092,7 +1136,8 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		} else if (boxed == Character.class) {
 			value = resultSet.getString(1);
 		} else if (resultClass == String.class || resultClass == byte[].class) {
-			value = readDetachedColumn(resultSet, resultSetMetaData, 1, resultClass, customRawRead, customRaw, resources);
+			int jdbcType = resources.scalarJdbcType(statementContext.getDatabaseDialect(), resultSet, resultSetMetaData);
+			value = readDetachedScalar(resultSet, resultSetMetaData, jdbcType, resultClass, customRawRead, customRaw, resources);
 		} else if (resultClass.isArray() || resultClass == List.class || resultClass == Set.class
 				|| resultClass.isEnum() || resultClass == UUID.class || resultClass == Year.class || resultClass == Object.class
 				|| (ResultSet.class.isAssignableFrom(resultClass) && JdbcCallbackContext.current() != null)
@@ -1171,8 +1216,10 @@ class DefaultResultSetMapper implements ResultSetMapper {
 				throw new DatabaseException("Cannot map " + GuardedJdbcValue.describeValueType(value) + " to " + resultClass.getName());
 		}
 
-		if (standardType && resultClass == Object.class && this.detachLobValues)
-			value = resources.detachLobs(value, resources.scalarJdbcType(resultSet, resultSetMetaData), "scalar Object value");
+		if (standardType && resultClass == Object.class && this.detachLobValues) {
+			int jdbcType = resources.scalarJdbcType(statementContext.getDatabaseDialect(), resultSet, resultSetMetaData);
+			value = resources.detachLobs(value, jdbcType, "scalar Object value");
+		}
 		if (standardType && ((resultClass == Object.class && !this.detachLobValues) || resultClass == java.sql.Blob.class
 				|| resultClass == java.sql.Clob.class || resultClass == java.sql.NClob.class)) resources.borrow(value);
 		if (standardType && resultClass == Object.class) value = resources.mappedValue(value);
@@ -1180,16 +1227,15 @@ class DefaultResultSetMapper implements ResultSetMapper {
 	}
 
 	@Nullable
-	private Object readDetachedColumn(ResultSet resultSet, ResultSetMetaData metadata, int column,
+	private Object readDetachedScalar(ResultSet resultSet, ResultSetMetaData metadata, int jdbcType,
 			Class<?> target, boolean rawRead, @Nullable Object raw, MappingResources resources) throws SQLException {
-		int jdbcType = resources.scalarJdbcType(resultSet, metadata);
 		if (MappingResources.requiresMaterialization(raw, target, jdbcType)) {
-			if (!rawRead) raw = resultSet.getObject(column);
-			return resources.materialize(raw, target, jdbcType, "column '" + metadata.getColumnLabel(column) + "'");
+			if (!rawRead) raw = resultSet.getObject(1);
+			return resources.materialize(raw, target, jdbcType, "column '" + metadata.getColumnLabel(1) + "'");
 		}
 		// Cross-type LOB conversions belong to the driver (e.g. DuckDB BLOB -> String).
 		// Preserve JDBC getter semantics outside the matching typed-LOB detachment policy.
-		return target == String.class ? resultSet.getString(column) : resultSet.getBytes(column);
+		return target == String.class ? resultSet.getString(1) : resultSet.getBytes(1);
 	}
 
 	private boolean resultSetHasMappedRowColumns(@NonNull Class<?> resultClass,
@@ -1393,18 +1439,27 @@ class DefaultResultSetMapper implements ResultSetMapper {
 		};
 	}
 
+	record MapLabel(String key, String location) {}
+
 	// Reader selection depends on both the JDBC type and the type name (for example TIMESTAMPTZ).
 	// Only metadata is cached. LOB limits, JDBC value lifetimes and conversions still apply to every value.
-	record SqliteMapColumn(int jdbcType, @Nullable String typeName, ColumnReader reader) {}
+	record MapColumn(ResultSetMetaData metadata, @Nullable String knownClass,
+			int jdbcType, @Nullable String typeName, ColumnReader reader) {}
 
-	private SqliteMapColumn sqliteMapColumn(SqliteMapColumn[] columns, ResultSetMetaData metadata,
-			StatementContext<?> context, int index) throws SQLException {
+	private MapColumn mapColumn(MapColumn[] columns, ResultSetMetaData metadata,
+			StatementContext<?> context, int index, boolean sqlite) throws SQLException {
+		MapColumn column = columns[index - 1];
+		String knownClass = sqlite ? StatementExecution.knownSqliteColumnClass(metadata, index) : null;
+		if (column != null && column.metadata() == metadata
+				&& (!sqlite || knownClass != null && knownClass.equals(column.knownClass())))
+			return column;
+
 		int jdbcType = metadata.getColumnType(index);
-		String typeName = metadata.getColumnTypeName(index);
-		SqliteMapColumn column = columns[index - 1];
-		if (column == null || column.jdbcType() != jdbcType || !Objects.equals(column.typeName(), typeName)) {
-			String normalized = Objects.toString(typeName, "").toUpperCase(Locale.ROOT);
-			column = new SqliteMapColumn(jdbcType, typeName, columnReaderFor(metadata, context, index, jdbcType, normalized));
+		String typeName = sqlite ? metadata.getColumnTypeName(index) : null;
+		if (column == null || column.metadata() != metadata || !Objects.equals(column.knownClass(), knownClass)
+				|| column.jdbcType() != jdbcType || !Objects.equals(column.typeName(), typeName)) {
+			String normalized = sqlite ? Objects.toString(typeName, "").toUpperCase(Locale.ROOT) : null;
+			column = new MapColumn(metadata, knownClass, jdbcType, typeName, columnReaderFor(metadata, context, index, jdbcType, normalized));
 			columns[index - 1] = column;
 		}
 		return column;

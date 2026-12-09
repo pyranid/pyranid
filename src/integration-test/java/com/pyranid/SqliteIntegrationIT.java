@@ -181,6 +181,74 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 	}
 
 	@Test
+	void scalarBlobLimitUsesEachRowsStorageClass() {
+		for (boolean cached : List.of(true, false)) {
+			Database db = Database.with(dataSource(), DatabaseType.SQLITE)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached).maxLobBytes(1L).detachLobValues(true).build())
+					.build();
+			for (String order : List.of("ASC", "DESC")) {
+				String sql = "WITH rows(id, v) AS (VALUES (1, NULL), (2, x'0102')) SELECT v FROM rows ORDER BY id " + order;
+				for (Class<?> target : List.of(byte[].class, Object.class)) {
+					var failure = Assertions.assertThrows(DatabaseException.class, () -> db.query(sql).fetchList(target),
+							"target=" + target + ", order=" + order + ", cached=" + cached);
+					Assertions.assertTrue(failure.getMessage().contains("exceeds configured materialization limit of 1 bytes"));
+				}
+			}
+		}
+	}
+
+	@Test
+	void scalarTextAndBlobKeepTheirRepresentationsInEitherOrder() {
+		for (boolean cached : List.of(true, false)) {
+			Database db = Database.with(dataSource(), DatabaseType.SQLITE)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached).maxLobBytes(1L).detachLobValues(true).build())
+					.build();
+			for (String order : List.of("ASC", "DESC")) {
+				String sql = "WITH rows(id, v) AS (VALUES (1, 'ab'), (2, x'01')) SELECT v FROM rows ORDER BY id " + order;
+				int textIndex = order.equals("ASC") ? 0 : 1;
+				int blobIndex = 1 - textIndex;
+				List<byte[]> bytes = db.query(sql).fetchList(byte[].class);
+				Assertions.assertEquals(2, bytes.size());
+				Assertions.assertArrayEquals(new byte[]{'a', 'b'}, bytes.get(textIndex));
+				Assertions.assertArrayEquals(new byte[]{1}, bytes.get(blobIndex));
+				List<Object> objects = db.query(sql).fetchList(Object.class);
+				Assertions.assertEquals(2, objects.size());
+				Assertions.assertEquals("ab", objects.get(textIndex));
+				Assertions.assertArrayEquals(new byte[]{1}, (byte[]) objects.get(blobIndex));
+			}
+		}
+	}
+
+	@Test
+	void switchingRowProjectionStillRechecksBlobTypeOnTheNextRow() {
+		record TextValue(String value) {}
+		record BinaryValue(byte[] value) {}
+		Database db = Database.with(dataSource(), DatabaseType.SQLITE)
+				.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(true).maxLobBytes(1L).build()).build();
+		// Prime a binary plan for the first row's NULL type so a stale signature would reuse it.
+		Assertions.assertNull(db.query("SELECT NULL AS value").fetchObject(BinaryValue.class).orElseThrow().value());
+		String sql = "WITH data(seq, value) AS (VALUES (1, NULL), (2, x'0102')) SELECT value FROM data ORDER BY seq";
+		var failure = Assertions.assertThrows(DatabaseException.class, () -> db.query(sql).fetchList(row -> {
+			if (row.resultSet().getObject(1) == null) return row.as(TextValue.class).map(Object.class::cast);
+			return row.as(BinaryValue.class).map(Object.class::cast);
+		}));
+		Assertions.assertTrue(failure.getMessage().contains("exceeds configured materialization limit"));
+	}
+
+	@Test
+	void numericRecordStillUsesTheDeclaredTemporalReaderWhenStorageChanges() {
+		record Amount(Double value) {}
+		Database db = database();
+		db.query("CREATE TABLE numeric_temporal (id INTEGER PRIMARY KEY, value DATETIME)").execute();
+		db.query("INSERT INTO numeric_temporal VALUES (1, 1.5), (2, 1700000000000)").execute();
+		Assertions.assertEquals(1.5, db.query("SELECT value FROM numeric_temporal WHERE id = 1")
+				.fetchObject(Amount.class).orElseThrow().value());
+		// SQLite exposes the real as a number but the integer as a timestamp.
+		String query = "SELECT value FROM numeric_temporal ORDER BY id";
+		Assertions.assertThrows(DatabaseException.class, () -> db.query(query).fetchList(Amount.class));
+	}
+
+	@Test
 	public void testSqliteReturningMapsMultipleGeneratedRows() {
 		Database db = database();
 		String table = "pyranid_sqlite_returning_keys";
@@ -938,24 +1006,59 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 			Assertions.assertTrue(limit.getMessage().contains("exceeds configured materialization limit"));
 			var duplicate = Assertions.assertThrows(DatabaseException.class,
 					() -> db.query("SELECT stamp AS V, v FROM map_storage").fetchList(Query.mapRowType()));
-			Assertions.assertTrue(duplicate.getMessage().contains("Duplicate column label 'v'"));
+			Assertions.assertTrue(duplicate.getMessage().contains("Duplicate column label 'v' (normalized from 'V' and 'v')"));
+			var firstColumnFailure = Assertions.assertThrows(DatabaseException.class,
+					() -> db.query("SELECT x'0102' AS V, 2 AS v").fetchList(Query.mapRowType()));
+			Assertions.assertTrue(firstColumnFailure.getMessage().contains("exceeds configured materialization limit"));
 		}
 	}
 
 	@Test
-	void mapReadersRecheckTheTypeNameWhenTheJdbcTypeStaysTheSame() throws SQLException {
+	void mapReadersPreserveIntegerWidthsAndDistinguishNullFromBlob() {
+		DataSource source = dataSource();
+		String query = """
+				WITH data(id, n, v) AS (VALUES (1, 2147483647, NULL), (2, 2147483648, x'0102'))
+				SELECT n, v FROM data ORDER BY id
+				""";
+		for (boolean cached : List.of(true, false)) {
+			Database db = Database.with(source, DatabaseType.SQLITE)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached).detachLobValues(true).maxLobBytes(2L).build())
+					.build();
+			Database limited = Database.with(source, DatabaseType.SQLITE)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached).detachLobValues(true).maxLobBytes(1L).build())
+					.build();
+			for (boolean nullFirst : List.of(true, false)) {
+				String sql = query + (nullFirst ? "ASC" : "DESC");
+				List<Map<String, Object>> rows = db.query(sql).fetchList(Query.mapRowType());
+				Assertions.assertEquals(2, rows.size());
+				Map<String, Object> small = rows.get(nullFirst ? 0 : 1);
+				Map<String, Object> large = rows.get(nullFirst ? 1 : 0);
+				Assertions.assertEquals(Integer.MAX_VALUE, small.get("n"));
+				Assertions.assertTrue(small.containsKey("v"));
+				Assertions.assertNull(small.get("v"));
+				Assertions.assertEquals(2147483648L, large.get("n"));
+				Assertions.assertArrayEquals(new byte[]{1, 2}, Assertions.assertInstanceOf(byte[].class, large.get("v")));
+				var failure = Assertions.assertThrows(DatabaseException.class, () -> limited.query(sql).fetchList(Query.mapRowType()));
+				Assertions.assertTrue(failure.getMessage().contains("exceeds configured materialization limit"));
+			}
+		}
+	}
+
+	@Test
+	void mapReadersAndLabelsFollowChangesToNativeMetadata() throws SQLException {
 		DataSource source = dataSource();
 		Database setup = Database.with(source, DatabaseType.SQLITE).build();
 		String timestamp = "2026-03-04T05:06:07Z";
 		setup.query("CREATE TABLE map_declarations (plain TEXT, zoned TIMESTAMPTZ)").execute();
 		setup.query("INSERT INTO map_declarations VALUES (:v, :v)").bind("v", timestamp).execute();
 		try (Connection connection = source.getConnection(); var statement = connection.createStatement();
-				 ResultSet declarations = statement.executeQuery("SELECT zoned AS v FROM map_declarations")) {
+				 ResultSet declarations = statement.executeQuery("SELECT zoned AS Zoned_Value FROM map_declarations")) {
 			Assertions.assertTrue(declarations.next());
 			ResultSetMetaData zoned = declarations.getMetaData();
 			Assertions.assertEquals(Types.VARCHAR, zoned.getColumnType(1));
 			Assertions.assertEquals("TIMESTAMPTZ", zoned.getColumnTypeName(1));
 			// Simulate a metadata decorator that changes the declaration for the next row of one cursor.
+			var delegate = new DefaultResultSetMapper(ResultSetMapper.withPlanCachingEnabled(true));
 			var mapper = new DefaultResultSetMapper(ResultSetMapper.withPlanCachingEnabled(true)) {
 				int row;
 
@@ -963,15 +1066,47 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 				protected <T> Map<String, Object> mapResultSetToMap(StatementContext<T> context, ResultSet rows,
 						ResultSetMetaData metadata) throws SQLException {
 					Assertions.assertEquals(Types.VARCHAR, metadata.getColumnType(1));
-					return super.mapResultSetToMap(context, rows, ++this.row == 2 ? zoned : metadata);
+					return delegate.mapResultSetToMap(context, rows, ++this.row == 2 ? zoned : metadata);
 				}
 			};
 			Database db = Database.with(source, DatabaseType.SQLITE).resultSetMapper(mapper).build();
 			List<Map<String, Object>> rows = db.query("SELECT plain AS v FROM map_declarations UNION ALL SELECT plain FROM map_declarations")
 					.fetchList(Query.mapRowType());
-			Assertions.assertEquals(timestamp, rows.get(0).get("v"));
-			Assertions.assertEquals(OffsetDateTime.parse(timestamp), rows.get(1).get("v"));
+			Assertions.assertEquals(Map.of("v", timestamp), rows.get(0));
+			Assertions.assertEquals(Map.of("zoned_value", OffsetDateTime.parse(timestamp)), rows.get(1));
 		}
+	}
+
+	@Test
+	void mapLabelsFollowTheMapperUsedForEachRow() {
+		var root = new DefaultResultSetMapper(ResultSetMapper.withNormalizationLocale(Locale.ROOT));
+		var turkish = new DefaultResultSetMapper(ResultSetMapper.withNormalizationLocale(Locale.forLanguageTag("tr")));
+		var alternating = new DefaultResultSetMapper(ResultSetMapper.withPlanCachingEnabled(true)) {
+			int row;
+
+			@Override
+			protected <T> Map<String, Object> mapResultSetToMap(StatementContext<T> context, ResultSet rows,
+					ResultSetMetaData metadata) throws SQLException {
+				return (++this.row % 2 == 1 ? root : turkish).mapResultSetToMap(context, rows, metadata);
+			}
+		};
+		var source = dataSource();
+		String sql = "SELECT 1 AS \"\u0130\" UNION ALL SELECT 2 UNION ALL SELECT 3";
+		var db = Database.with(source, DatabaseType.SQLITE).resultSetMapper(alternating).build();
+		Assertions.assertEquals(List.of(Map.of("i\u0307", 1), Map.of("i", 2), Map.of("i\u0307", 3)),
+				db.query(sql).fetchList(Query.mapRowType()));
+
+		var custom = new DefaultResultSetMapper(ResultSetMapper.withPlanCachingEnabled(true)) {
+			int calls;
+
+			@Override
+			protected String normalizeColumnLabel(String label) {
+				return label + ++this.calls;
+			}
+		};
+		var customDb = Database.with(source, DatabaseType.SQLITE).resultSetMapper(custom).build();
+		Assertions.assertEquals(List.of(Map.of("\u01301", 1), Map.of("\u01302", 2), Map.of("\u01303", 3)),
+				customDb.query(sql).fetchList(Query.mapRowType()));
 	}
 
 	private SQLiteDataSource customDateFormatSource(String format) {
@@ -1060,5 +1195,50 @@ public class SqliteIntegrationIT extends AbstractPortableJdbcIntegrationTests {
 		return CapabilityFlags.builder()
 				.supportsReadOnlyTransactions(false)
 				.build();
+	}
+
+	public record StorageRow(Object stamp, byte[] payload) {}
+
+	public static final class StorageBean {
+		private Object stamp;
+		private byte[] payload;
+		public Object getStamp() { return this.stamp; }
+		public void setStamp(Object stamp) { this.stamp = stamp; }
+		public byte[] getPayload() { return this.payload; }
+		public void setPayload(byte[] payload) { this.payload = payload; }
+	}
+
+	@Test
+	void recordAndBeanReadersFollowEachRowsStorageClasses() {
+		DataSource source = dataSource();
+		Database setup = Database.with(source, DatabaseType.SQLITE).build();
+		setup.query("CREATE TABLE row_storage (id INTEGER PRIMARY KEY, stamp DATETIME, payload)").execute();
+		setup.query("INSERT INTO row_storage VALUES (1, '2026-03-04 05:06:07', NULL), (2, x'11', x'12')").execute();
+		LocalDateTime stamp = LocalDateTime.of(2026, 3, 4, 5, 6, 7);
+		for (boolean cached : List.of(true, false)) {
+			Database db = Database.with(source, DatabaseType.SQLITE)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached).maxLobBytes(1L).build()).build();
+			for (boolean textFirst : List.of(true, false)) {
+				String order = textFirst ? " ASC" : " DESC";
+				Query query = db.query("SELECT stamp, payload FROM row_storage ORDER BY id" + order);
+				List<StorageRow> records = query.fetchList(StorageRow.class);
+				List<StorageRow> beans = query.fetchList(StorageBean.class).stream()
+						.map(bean -> new StorageRow(bean.getStamp(), bean.getPayload())).toList();
+				for (List<StorageRow> rows : List.of(records, beans)) {
+					StorageRow text = rows.get(textFirst ? 0 : 1);
+					StorageRow blob = rows.get(textFirst ? 1 : 0);
+					Assertions.assertEquals(stamp, text.stamp());
+					Assertions.assertNull(text.payload());
+					Assertions.assertArrayEquals(new byte[]{0x11}, Assertions.assertInstanceOf(byte[].class, blob.stamp()));
+					Assertions.assertArrayEquals(new byte[]{0x12}, blob.payload());
+				}
+
+				Query oversized = db.query("SELECT CASE WHEN id = 2 THEN x'0102' END AS payload FROM row_storage ORDER BY id" + order);
+				for (Class<?> type : List.of(StorageRow.class, StorageBean.class)) {
+					DatabaseException limit = Assertions.assertThrows(DatabaseException.class, () -> oversized.fetchList(type));
+					Assertions.assertTrue(limit.getMessage().contains("exceeds configured materialization limit"));
+				}
+			}
+		}
 	}
 }

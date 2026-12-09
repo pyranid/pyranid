@@ -250,6 +250,8 @@ PostgreSQL JSONB/hstore `?`, `?|`, and `?&` operators are supported. When the [`
 
 For SQL Server and SQLite, brackets always quote identifiers, including in predicates and implicit aliases such as `SELECT 1 [a:b]`. Other database types retain their existing subscript rules. Pyranid selects the lexical mode using the database type supplied to [`Database.with(dataSource, databaseType)`](https://javadoc.pyranid.com/com/pyranid/Database.html#with(javax.sql.DataSource,com.pyranid.DatabaseType)), including for `ARRAY[:a, :b]` and `arr[:i]`.
 
+In PostgreSQL, `items[lo:hi]` slices an array using the SQL expressions `lo` and `hi`. To omit the lower bound and slice through the SQL column `hi`, write `items[: hi]` with a space after the colon. The compact form `items[:hi]` binds the named parameter `hi` and returns one element.
+
 DuckDB SQL uses `:` inside struct literals (`{'key':expr}`) and list slicing (`list[a:b]`); when the character after `:` can start an identifier, Pyranid parses it as a named parameter. Write a space after the colon (`{'key': expr}` - bound parameters still work, e.g. `{'key': :value}`), or use `struct_pack(key := expr)` / `list_slice(...)`. DuckDB `::` casts and `->`/`->>` JSON operators need no escaping.
 
 Suppose we have a custom `Car` like this:

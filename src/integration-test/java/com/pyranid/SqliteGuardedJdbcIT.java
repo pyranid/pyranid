@@ -80,15 +80,19 @@ class SqliteGuardedJdbcIT {
 
 	public record Named(Integer id, String name) {}
 
-	@Test
-	void sqlDataTypeMapRefusesOnlyTheColumnTypeItNames(@TempDir Path directory) {
-		var source = new SQLiteDataSource() {
+	private static SQLiteDataSource withMappedType(String typeName) {
+		return new SQLiteDataSource() {
 			@Override public Connection getConnection() throws SQLException {
 				Connection connection = super.getConnection();
-				connection.setTypeMap(new HashMap<>(Map.of("ADDR_T", Address.class)));
+				connection.setTypeMap(new HashMap<>(Map.of(typeName, Address.class)));
 				return connection;
 			}
 		};
+	}
+
+	@Test
+	void sqlDataTypeMapRefusesOnlyTheColumnTypeItNames(@TempDir Path directory) {
+		var source = withMappedType("ADDR_T");
 		source.setUrl("jdbc:sqlite:" + directory.resolve("type-map.db"));
 		Database database = Database.with(source, DatabaseType.SQLITE).build();
 		database.query("CREATE TABLE people (id INTEGER, name TEXT, photo BLOB, addr ADDR_T)").execute();
@@ -109,6 +113,27 @@ class SqliteGuardedJdbcIT {
 		assertTrue(root.getMessage().startsWith("Configured JDBC type conversions require a typed raw connection for column 3 (addr: "),
 				root.getMessage());
 		assertTrue(root.getMessage().endsWith(" ADDR_T)"), root.getMessage());
+	}
+
+	@Test
+	void builtInMappingChecksConfiguredTypeNamesOnEachSqliteRow() {
+		var source = withMappedType("TEXT");
+		source.setUrl("jdbc:sqlite::memory:");
+		for (boolean cached : List.of(true, false)) {
+			Database database = Database.with(source, DatabaseType.SQLITE)
+					.resultSetMapper(ResultSetMapper.withPlanCachingEnabled(cached).build()).build();
+			assertEquals(List.of(Map.of("v", 1)), database.query("SELECT 1 AS v").fetchList(Query.mapRowType()));
+			for (String order : List.of("ASC", "DESC")) {
+				String sql = "WITH data(id, v) AS (VALUES (1, 7), (2, 'text')) SELECT v FROM data ORDER BY id " + order;
+				DatabaseException failure = assertThrows(DatabaseException.class, () -> database.query(sql).fetchList(Query.mapRowType()),
+						"order=" + order + ", cached=" + cached);
+				Throwable cause = failure;
+				while (cause.getCause() != null) cause = cause.getCause();
+				assertInstanceOf(java.sql.SQLFeatureNotSupportedException.class, cause);
+				assertTrue(cause.getMessage().contains("column 1 (v: "), cause.getMessage());
+				assertTrue(cause.getMessage().endsWith(" TEXT)"), cause.getMessage());
+			}
+		}
 	}
 
 	private static final String EXPIRED = "Pyranid-managed JDBC handle is no longer valid outside its callback";

@@ -166,6 +166,35 @@ class SqlCompilerDialectTests {
 	}
 
 	@Test
+	void postgresDistinguishesSliceBoundsFromNamedSubscripts() {
+		String sql = "SELECT items[lo:hi], items /* [:ignored] */ [:idx], items -- :ignored\n [:next], "
+				+ "items[: hi], items[:lo : :end], matrix[lo:hi][:col], "
+				+ "items[greatest(lo, :min):hi], items[other[:pos]:hi], ARRAY[items[lo:hi],items[:a]], "
+				+ "items[CASE WHEN :ok THEN :a ELSE :b END:hi], items[:idx::int], t. /* keyword field */ array[zone:hi], :tail";
+		var parsed = SqlCompiler.parseNamedParameterSql(sql, DatabaseType.POSTGRESQL);
+		assertEquals(List.of("idx", "next", "lo", "end", "col", "min", "pos", "a", "ok", "a", "b", "idx", "tail"),
+				parsed.parameterNames);
+		assertEquals("SELECT items[lo:hi], items /* [:ignored] */ [?], items -- :ignored\n [?], "
+				+ "items[: hi], items[? : ?], matrix[lo:hi][?], "
+				+ "items[greatest(lo, ?):hi], items[other[?]:hi], ARRAY[items[lo:hi],items[?]], "
+				+ "items[CASE WHEN ? THEN ? ELSE ? END:hi], items[?::int], t. /* keyword field */ array[zone:hi], ?", String.join("?", parsed.sqlFragments));
+	}
+
+	@Test
+	void postgresKeepsBindsAfterOperatorsAndBetweenModifiersInsideSubscripts() {
+		for (String modifier : List.of("SYMMETRIC", "ASYMMETRIC")) {
+			String predicate = "x BETWEEN " + modifier + " :min AND :max";
+			String sql = "SELECT items[1 OPERATOR(pg_catalog.+) :delta], items[1 OPERATOR(+) :step], "
+					+ "items[CASE WHEN " + predicate + " THEN :yes ELSE :no END:hi]";
+			var parsed = SqlCompiler.parseNamedParameterSql(sql, DatabaseType.POSTGRESQL);
+			assertEquals(List.of("delta", "step", "min", "max", "yes", "no"), parsed.parameterNames);
+			assertEquals("SELECT items[1 OPERATOR(pg_catalog.+) ?], items[1 OPERATOR(+) ?], "
+					+ "items[CASE WHEN x BETWEEN " + modifier + " ? AND ? THEN ? ELSE ? END:hi]",
+					String.join("?", parsed.sqlFragments));
+		}
+	}
+
+	@Test
 	void postgresScansExpressionsInsideNestedArrayConstructors() {
 		String sql = "SELECT ARRAY[[:doc::jsonb ? :key], [:doc::jsonb ?? :other]]::boolean[][]";
 		var parsed = SqlCompiler.parseNamedParameterSql(sql, DatabaseType.POSTGRESQL);

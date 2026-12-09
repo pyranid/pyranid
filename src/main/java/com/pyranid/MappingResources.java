@@ -74,7 +74,10 @@ final class MappingResources implements AutoCloseable {
 		return this.nested.acquire();
 	}
 
-	int scalarJdbcType(ResultSet resultSet, ResultSetMetaData metadata) throws SQLException {
+	int scalarJdbcType(DatabaseDialect dialect, ResultSet resultSet, ResultSetMetaData metadata) throws SQLException {
+		// Xerial can report a different JDBC type for the same column on the next row.
+		if (dialect instanceof SqliteDialect)
+			return metadata.getColumnType(1);
 		if (this.scalarResultSet == null || this.scalarResultSet.get() != resultSet) {
 			int jdbcType = metadata.getColumnType(1);
 			WeakReference<ResultSet> cursor = new WeakReference<>(resultSet);

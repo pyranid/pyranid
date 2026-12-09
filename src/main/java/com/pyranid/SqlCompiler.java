@@ -97,7 +97,8 @@ final class SqlCompiler {
 		int previousMeaningfulIndex = -1;
 		PostgresOperatorPart postgresOperatorPart = null;
 		int postgresIdentifierEnd = -1;
-		int postgresArrayDepth = 0;
+		PostgresBracket postgresBracket = null;
+		int postgresWordPrefix = -1;
 
 		for (int i = 0; i < sql.length(); ) {
 			if (oracleQuoteClosingDelimiter != null) {
@@ -276,7 +277,18 @@ final class SqlCompiler {
 				continue;
 			}
 
+			// Keep the token before the current word, including across comments on either side of a dot.
+			if (postgres && Character.isJavaIdentifierPart(c) && !isIdentifierContinuation(sql, i)) {
+				postgresWordPrefix = previousMeaningfulIndex;
+				if (postgresBracket != null && postgresBracket.parens == 0 && !qualifiedOrBoundWord(sql, postgresWordPrefix)) {
+					if ((c == 'C' || c == 'c') && postgresWordStartsAt(sql, i, "CASE")) ++postgresBracket.caseDepth;
+					else if ((c == 'E' || c == 'e') && postgresBracket.caseDepth > 0 && postgresWordStartsAt(sql, i, "END"))
+						--postgresBracket.caseDepth;
+				}
+			}
+
 			// In OPERATOR(schema.symbol), only the operator name may contain a literal question mark.
+			boolean qualifiedOperatorOperand = postgresOperatorPart == PostgresOperatorPart.OPERAND;
 			if (postgresOperatorPart != null && i > postgresIdentifierEnd && !Character.isWhitespace(c)) {
 				switch (postgresOperatorPart) {
 					case OPERAND -> {
@@ -286,7 +298,8 @@ final class SqlCompiler {
 					case CLOSE -> postgresOperatorPart = c == ')' ? PostgresOperatorPart.OPERAND : null;
 					case DOT -> postgresOperatorPart = c == '.' ? PostgresOperatorPart.NAME : null;
 					case SCHEMA, NAME -> {
-						int end = postgresOperatorPart == PostgresOperatorPart.NAME ? appendPostgresQuestionMarkOperator(sql, i, sqlFragment) : i;
+						int end = appendPostgresOperator(sql, i, sqlFragment, postgresOperatorPart == PostgresOperatorPart.NAME,
+								postgresBracket != null);
 						if (end > i) {
 							previousMeaningfulIndex = end - 1;
 							i = end;
@@ -300,7 +313,8 @@ final class SqlCompiler {
 					}
 				}
 			}
-			if (postgres && c == '(' && postgresKeywordEndsAt(sql, previousMeaningfulIndex, "OPERATOR"))
+			if (postgres && c == '(' && !qualifiedOrBoundWord(sql, postgresWordPrefix)
+					&& postgresKeywordEndsAt(sql, previousMeaningfulIndex, "OPERATOR"))
 				postgresOperatorPart = PostgresOperatorPart.SCHEMA;
 
 			if ((c == 'U' || c == 'u') && !isIdentifierContinuation(sql, i)
@@ -374,19 +388,31 @@ final class SqlCompiler {
 				}
 			}
 
-			// Inner brackets in a PostgreSQL ARRAY constructor enclose expressions even when
-			// they follow an opening bracket or comma. Resume ordinary bracket rules at its end.
-			if (c == '[' && postgres && (postgresArrayDepth > 0 || postgresKeywordEndsAt(sql, previousMeaningfulIndex, "ARRAY"))) {
-				++postgresArrayDepth;
-			} else if (c == ']' && postgresArrayDepth > 0) {
-				--postgresArrayDepth;
-			} else if (c == '[' && !duckDb && jsonScope == null
-					&& (bracketIdentifiers || !isBracketSubscriptStart(sql, i))) {
-				inBracketQuote = true;
-				bracketQuoteStartIndex = i;
-				sqlFragment.append(c);
-				++i;
-				continue;
+			if (c == '[' && !duckDb && jsonScope == null) {
+				if (postgres) {
+					boolean qualifiedOrBound = previousMeaningfulIndex >= 0 && Character.isJavaIdentifierPart(sql.charAt(previousMeaningfulIndex))
+							&& qualifiedOrBoundWord(sql, postgresWordPrefix);
+					boolean constructor = !qualifiedOrBound && postgresKeywordEndsAt(sql, previousMeaningfulIndex, "ARRAY");
+					boolean subscript = !constructor && (qualifiedOrBound || isBracketSubscriptAfter(sql, previousMeaningfulIndex));
+					// Inside a multidimensional ARRAY, brackets after '[' or ',' start another constructor.
+					if (constructor || subscript || postgresBracket != null && postgresBracket.constructor) {
+						postgresBracket = new PostgresBracket(postgresBracket, !subscript);
+					} else {
+						inBracketQuote = true;
+					}
+				} else {
+					inBracketQuote = bracketIdentifiers || !isBracketSubscriptAfter(sql, previousNonWhitespaceIndex(sql, i - 1));
+				}
+				if (inBracketQuote) {
+					bracketQuoteStartIndex = i;
+					sqlFragment.append(c);
+					++i;
+					continue;
+				}
+			} else if (postgresBracket != null) {
+				if (c == ']') postgresBracket = postgresBracket.parent;
+				else if (c == '(') ++postgresBracket.parens;
+				else if (c == ')') --postgresBracket.parens;
 			}
 
 			if (dollarQuotes && c == '$' && !isIdentifierContinuation(sql, i)) {
@@ -419,6 +445,7 @@ final class SqlCompiler {
 					// pgjdbc requires each SQL operator question mark to be escaped exactly once.
 					sqlFragment.append("??");
 					i += alreadyEscapedOperator ? 2 : 1;
+					previousMeaningfulIndex = i - 1;
 					continue;
 				}
 
@@ -429,6 +456,15 @@ final class SqlCompiler {
 				// Postgres type-cast operator (::), do not treat second ':' as a parameter prefix.
 				sqlFragment.append("::");
 				i += 2;
+				continue;
+			}
+
+			if (c == ':' && postgresBracket != null && !qualifiedOperatorOperand
+					&& postgresBracket.isSliceSeparator(sql, i, previousMeaningfulIndex, postgresWordPrefix)) {
+				postgresBracket.inUpperBound = true;
+				sqlFragment.append(c);
+				previousMeaningfulIndex = i;
+				++i;
 				continue;
 			}
 
@@ -443,6 +479,7 @@ final class SqlCompiler {
 				parameterNames.add(parameterName);
 				sqlFragments.add(sqlFragment.toString());
 				sqlFragment.setLength(0);
+				postgresWordPrefix = i;
 				i = nameEndIndex;
 				previousMeaningfulIndex = nameEndIndex - 1;
 				continue;
@@ -464,6 +501,40 @@ final class SqlCompiler {
 		if (nativeMarkerIndex >= 0 && !parameterNames.isEmpty())
 			throw nativeParameterException(sql, nativeMarkerIndex);
 		return new ParsedSql(sqlFragments, parameterNames);
+	}
+
+	/** A PostgreSQL array constructor contains expressions; a subscript also admits one slice separator. */
+	private static final class PostgresBracket {
+		private final @Nullable PostgresBracket parent;
+		private final boolean constructor;
+		private int parens;
+		private int caseDepth;
+		private boolean inUpperBound;
+
+		private PostgresBracket(@Nullable PostgresBracket parent, boolean constructor) {
+			this.parent = parent;
+			this.constructor = constructor;
+		}
+
+		private boolean isSliceSeparator(String sql, int colon, int previous, int beforeWord) {
+			if (this.constructor || this.parens != 0 || this.caseDepth != 0 || this.inUpperBound) return false;
+			char last = sql.charAt(previous);
+			// [:index] is a named index. PostgreSQL's omitted lower bound can be written [: upper].
+			if (last == '[') return colon + 1 == sql.length() || !Character.isJavaIdentifierStart(sql.charAt(colon + 1));
+			if (last == ')' || last == ']' || last == '\'' || last == '"') return true;
+			String word = keywordBefore(sql, previous);
+			if (word == null) return false;
+			if (qualifiedOrBoundWord(sql, beforeWord)) return true;
+			// A keyword can be an identifier in operand position, e.g. items[zone:hi].
+			if ("NOT".equals(word)) return false;
+			if (beforeWord >= 0 && "[+-*/%<>=~!@#^&|".indexOf(sql.charAt(beforeWord)) >= 0) return true;
+			if ("ZONE".equals(word)) return !postgresKeywordEndsAt(sql, beforeWord, "TIME");
+			if ("SYMMETRIC".equals(word) || "ASYMMETRIC".equals(word))
+				return !postgresKeywordEndsAt(sql, beforeWord, "BETWEEN");
+			return !SLICE_OPERAND_PREFIXES.contains(word);
+		}
+
+		private static final Set<String> SLICE_OPERAND_PREFIXES = Set.of("AND", "OR", "IS", "LIKE", "ILIKE", "BETWEEN", "FROM", "TO", "ESCAPE", "OVERLAPS");
 	}
 
 	/** Only the top level of an Oracle JSON object member admits a colon as a separator. */
@@ -638,18 +709,12 @@ final class SqlCompiler {
 		return previous >= 0x80 || Character.isJavaIdentifierPart(previous);
 	}
 
-	private static boolean isBracketSubscriptStart(@NonNull String sql,
-																								 int startIndex) {
-		requireNonNull(sql);
+	private static int previousNonWhitespaceIndex(String sql, int i) {
+		while (i >= 0 && Character.isWhitespace(sql.charAt(i))) --i;
+		return i;
+	}
 
-		if (startIndex <= 0)
-			return false;
-
-		int previousIndex = startIndex - 1;
-
-		while (previousIndex >= 0 && Character.isWhitespace(sql.charAt(previousIndex)))
-			--previousIndex;
-
+	private static boolean isBracketSubscriptAfter(String sql, int previousIndex) {
 		if (previousIndex < 0)
 			return false;
 
@@ -789,6 +854,16 @@ final class SqlCompiler {
 
 	private enum PostgresOperatorPart { SCHEMA, DOT, NAME, CLOSE, OPERAND }
 
+	private static boolean qualifiedOrBoundWord(String sql, int prefix) {
+		return prefix >= 0 && (sql.charAt(prefix) == '.' || sql.charAt(prefix) == ':');
+	}
+
+	private static boolean postgresWordStartsAt(String sql, int start, String word) {
+		int end = start + word.length();
+		return sql.regionMatches(true, start, word, 0, word.length())
+				&& (end == sql.length() || !isIdentifierContinuation(sql, end + 1));
+	}
+
 	private static boolean postgresKeywordEndsAt(String sql, int last, String keyword) {
 		int start = last + 1 - keyword.length();
 		return sql.regionMatches(true, start, keyword, 0, keyword.length()) && !isIdentifierContinuation(sql, start);
@@ -805,14 +880,18 @@ final class SqlCompiler {
 		return end;
 	}
 
-	private static int appendPostgresQuestionMarkOperator(String sql, int start, StringBuilder fragment) {
+	private static int appendPostgresOperator(String sql, int start, StringBuilder fragment, boolean qualified, boolean inBracket) {
 		int end = start;
 		boolean hasQuestionMark = false;
 		while (end < sql.length() && "+-*/<>=~!@#%^&|`?".indexOf(sql.charAt(end)) >= 0
 				&& !sql.startsWith("/*", end) && !sql.startsWith("--", end)) {
 			if (sql.charAt(end++) == '?') hasQuestionMark = true;
 		}
-		if (!hasQuestionMark) return start;
+		if (end == start || (hasQuestionMark ? !qualified : !inBracket)) return start;
+		if (!hasQuestionMark) {
+			fragment.append(sql, start, end);
+			return end;
+		}
 
 		for (int i = start; i < end; ++i) {
 			char c = sql.charAt(i);
